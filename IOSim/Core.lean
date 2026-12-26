@@ -1,4 +1,5 @@
 import IOSim.Classes
+import IOSim.Network
 
 /-!
 # The `IOSim` monad
@@ -12,28 +13,6 @@ can forge references, which breaks memory safety; the rest of the API cannot.
 
 namespace IOSim
 namespace Internal
-
-private opaque AnyPointed : NonemptyType.{0}
-/-- A value whose type has been forgotten. -/
-def Any : Type := AnyPointed.type
-instance : Nonempty Any := AnyPointed.property
-
-private unsafe def Any.mkImpl {α : Type} (a : α) : Any := unsafeCast a
-@[implemented_by Any.mkImpl] opaque Any.mk {α : Type} (a : α) : Any
-private unsafe def Any.getImpl (α : Type) (x : Any) : Option α := some (unsafeCast x)
-/-- Undefined behaviour unless `x` was made from an `α`. -/
-@[implemented_by Any.getImpl] opaque Any.get (α : Type) (x : Any) : Option α
-
-inductive Cell where
-  /-- Accesses to a `quiet` reference are not scheduling points. -/
-  | ref (value : Any) (quiet : Bool)
-  | mutex (owner : Option Nat)
-  /-- The threads that are waiting, oldest first. -/
-  | condvar (waiters : List Nat)
-  /-- The result of a thread or a promise. -/
-  | task (value : Option Any) (canceled : Bool)
-
-abbrev Heap := Array Cell
 
 inductive ActResult (α : Type) where
   /-- `written` cells may unblock other threads. If the action is not `visible`, meaning no other
@@ -79,6 +58,8 @@ inductive Prog where
   | now (k : Nat → Prog)
   | rand (lo hi : Nat) (k : Nat → Prog)
   | println (s : String) (k : Unit → Prog)
+  /-- An action on the simulated network. -/
+  | net (name : String) (act : World → Prog × World)
 
 instance : Inhabited Prog := ⟨.throw (.userError "default")⟩
 
@@ -232,6 +213,15 @@ private def Task.id? : Task σ α → Option Nat
   | .cell id _ => some id
 
 private def newPromise : IOSim σ (Promise σ α) := alloc "new promise" (.task none false) .mk
+
+/-! ## For the network -/
+
+def Internal.netOp (name : String) (act : StateM World α) : IOSim σ α :=
+  ⟨fun k => .net name fun w => let (a, w) := act w; (k a, w)⟩
+
+/-- The task whose result the network will put in this cell. -/
+def Internal.netTask (cell : Nat) (wrap : α → β) : Task σ (Except IO.Error β) :=
+  .cell cell fun x => (x.get (Except IO.Error α)).map (·.map wrap)
 
 /-! ## Instance -/
 

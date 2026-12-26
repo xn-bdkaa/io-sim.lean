@@ -25,8 +25,9 @@ abbrev Schedule := List (Nat × Nat)
 structure Config where
   /-- Size of the worker pool, `LEAN_NUM_THREADS` in reality; `none` is unlimited. -/
   workers : Option Nat := none
-  /-- Seed for `rand`. -/
+  /-- Seed for `rand` and for the network. -/
   seed : Nat := 0
+  network : Network := {}
   /-- A Lean process does not exit before all its tasks have finished. If `true`, simulate this:
   keep running after the main thread has returned. -/
   awaitTasks : Bool := false
@@ -41,13 +42,15 @@ inductive EventKind where
   | wake
   | throw (e : String)
   | finish
+  /-- Something happened on the network. -/
+  | network (msg : String)
   deriving Repr, BEq
 
 structure Event where
   /-- Simulated time in nanoseconds. -/
   time : Nat
-  /-- Thread 0 is the main thread. -/
-  thread : Nat
+  /-- Thread 0 is the main thread; `none` is the network. -/
+  thread : Option Nat
   kind : EventKind
   deriving Repr, BEq
 
@@ -64,9 +67,10 @@ instance : ToString EventKind where
     | .wake => "wake"
     | .throw e => s!"throw {e}"
     | .finish => "finish"
+    | .network msg => msg
 
 instance : ToString Event where
-  toString e := s!"{showTime e.time} {threadName e.thread}: {e.kind}"
+  toString e := s!"{showTime e.time} {e.thread.elim "network" threadName}: {e.kind}"
 
 inductive Outcome (α : Type) where
   | ok (a : α)
@@ -96,8 +100,10 @@ structure SimResult (α : Type) where
   schedule : Schedule
   /-- Threads that had not finished when the simulation ended. -/
   unfinished : List Nat
+  /-- The seed it ran with, `Config.seed`. -/
+  seed : Nat
 
-instance : Inhabited (SimResult α) := ⟨⟨.outOfSteps, [], 0, [], []⟩⟩
+instance : Inhabited (SimResult α) := ⟨⟨.outOfSteps, [], 0, [], [], 0⟩⟩
 
 def SimResult.value? (r : SimResult α) : Option α :=
   match r.outcome with
@@ -147,6 +153,7 @@ structure State where
   /-- Wake-up times and threads, sorted by time. -/
   timers : List (Nat × Nat) := []
   gen : StdGen
+  net : Net
   mainResult : Option Any := none
   /-- Latest first, as is `deviations`. -/
   trace : List Event := []
@@ -162,11 +169,12 @@ inductive Step where
 namespace State
 
 def init (x : ∀ σ, IOSim σ α) (config : Config) : State :=
-  { config, gen := mkStdGen config.seed
+  let (gen, netGen) := RandomGen.split (mkStdGen config.seed)
+  { config, gen, net := { config := config.network, gen := netGen }
     threads := #[{ code := mainProg x, cell := 0, prio := .dedicated }] }
 
 def log (s : State) (thread : Nat) (kind : EventKind) : State :=
-  { s with trace := { time := s.time, thread, kind } :: s.trace }
+  { s with trace := { time := s.time, thread := some thread, kind } :: s.trace }
 
 def modify (s : State) (t : Nat) (f : Thread → Thread) : State :=
   { s with threads := s.threads.modify t f }
@@ -189,6 +197,7 @@ def result (α : Type) (s : State) (o : Outcome Any) : SimResult α where
   time := s.time
   schedule := s.deviations.reverse
   unfinished := s.unfinished
+  seed := s.config.seed
 
 /-- Make a thread that is not runnable so, bypassing the pool. -/
 def wake (s : State) (t : Nat) : State :=
@@ -239,6 +248,12 @@ def assignWorker? (s : State) : Option State := do
   let prio t := (s.threads[t]?.map (·.prio)).getD 0
   let t := s.pool.foldl (fun best t => if prio t > prio best then t else best) first
   return { s with pool := s.pool.erase t }.wake t
+
+/-- Perform an action on the network, and wake the threads that waited for it. -/
+def onNet (s : State) (act : StateM World α) : α × State :=
+  let (a, w) := act { now := s.time, net := s.net, heap := s.heap }
+  let events := w.log.map fun msg => { time := s.time, thread := none, kind := .network msg : Event }
+  (a, { s with net := w.net, heap := w.heap, trace := events ++ s.trace }.notify w.written)
 
 def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
   let s := (s.log t .finish).modify t ({ · with status := .finished, handlers := [] })
@@ -296,6 +311,9 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .rand lo hi k =>
     let (n, gen) := randNat s.gen lo hi
     .more ({ s with gen }.goto t (k n))
+  | .net name act =>
+    let (next, s) := (s.log t (.op { name })).onNet act
+    .more { s.goto t next with current := none, runq := s.runq ++ [t] }
   | .println msg k => .more ((s.goto t (k ())).log t (.println msg))
 
 /-- Run the thread at queue position `i`. -/
@@ -313,13 +331,24 @@ def step (s : State) : Step :=
     | none => .more { s with current := none }
   | none =>
     if let some s := s.assignWorker? then .more s else
-    -- Sleepers due at this very instant all wake before any thread runs.
-    let due := s.timers.head?.any fun (time, _) => s.runq.isEmpty || time ≤ s.time
-    match due, s.timers, s.runq with
-    | true, (time, t) :: timers, _ => .more ({ s with time, timers }.wake t |>.log t .wake)
-    | _, _, [] => .halt (.deadlock s.unfinished) s
-    | _, _, [t] => .more { s with current := some t, runq := [] }
-    | _, _, _ => .choose s
+    -- Everything due at this very instant happens before any thread runs.
+    let isDue (time : Nat) := s.runq.isEmpty || time ≤ s.time
+    let sleeper? := s.timers.head?.filter (isDue ·.1)
+    let event? := s.net.events.head?.filter (isDue ·.1)
+    match sleeper?, event? with
+    | some (time, t), none => .more (wakeSleeper time t)
+    | none, some (time, e) => .more (netEvent time e)
+    | some (time, t), some (time', e) =>
+      .more (if time ≤ time' then wakeSleeper time t else netEvent time' e)
+    | none, none => match s.runq with
+      | [] => .halt (.deadlock s.unfinished) s
+      | [t] => .more { s with current := some t, runq := [] }
+      | _ => .choose s
+where
+  wakeSleeper (time t : Nat) : State :=
+    { s with time, timers := s.timers.tail }.wake t |>.log t .wake
+  netEvent (time : Nat) (e : NetEvent) : State :=
+    ({ s with time, net := { s.net with events := s.net.events.tail } }.onNet (Net.handle e)).2
 
 end State
 

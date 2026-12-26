@@ -1,4 +1,6 @@
-import IOSim.Classes
+import Std.Async.TCP
+import Std.Async.UDP
+import IOSim.NetClasses
 
 /-! # Running for real: every operation is the one from `IO` or `Std` -/
 
@@ -48,3 +50,32 @@ instance : MonadChannel IO where
   isClosed c := c.isClosed
   tryRecv c := c.tryRecv
   recv c := (c.recv : BaseIO _)
+
+open Std.Async in
+instance : MonadNet IO where
+  TcpServer := TCP.Socket.Server
+  TcpClient := TCP.Socket.Client
+  UdpSocket := UDP.Socket
+  serverMk := TCP.Socket.Server.mk
+  serverBind s a := s.bind a
+  serverListen s n := s.listen n
+  serverAcceptTask s := s.accept.toIO
+  serverTryAccept s := s.tryAccept
+  serverClose s := s.close
+  serverSockName s := s.getSockName
+  clientMk := TCP.Socket.Client.mk
+  clientBind s a := s.bind a
+  clientConnectTask s a := (s.connect a).toIO
+  clientSendTask s d := (s.send d).toIO
+  clientRecvTask s n := (s.recv? n).toIO
+  clientShutdownTask s := s.shutdown.toIO
+  clientClose s := s.close
+  clientSockName s := s.getSockName
+  clientPeerName s := s.getPeerName
+  udpMk := UDP.Socket.mk
+  udpBind s a := s.bind a
+  udpConnect s a := s.connect a
+  udpSendTask s d a := (s.send d a).toIO
+  udpRecvTask s n := (s.recv n).toIO
+  udpSockName s := s.getSockName
+  udpPeerName s := s.getPeerName

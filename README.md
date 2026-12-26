@@ -35,7 +35,40 @@ Simulations are pure, so they can be tests that run at build time: `#guard explo
   blocked on a mutex, a condition variable or `waitAny` keeps it;
 - tasks left running when `main` returns (`SimResult.unfinished`, `awaitTasks`).
 
-`explore` tries all schedules with few deviations from round robin; `fuzz` tries random ones.
+`explore` tries all schedules with few deviations from round robin. `fuzz` tries random ones, each with
+its own seed for `rand` and the network; replay a counterexample with its `seed` and `schedule`.
+
+## Network
+
+`[MonadNet m]` has the TCP and UDP sockets of `Std.Async`. Functions that return `Async α` there wait
+here (`c.recv? 100`), or return a task (`c.recvTask 100`), which `waitTimeout` can wait for.
+
+```lean
+import IOSim
+open Conc IOSim Std.Net
+
+def ping (m : Type → Type) [MonadConc m] [MonadNet m] : m Unit := do
+  let server : UDP.Socket m ← UDP.Socket.mk
+  let client : UDP.Socket m ← UDP.Socket.mk
+  server.bind (.v4 ⟨.ofParts 127 0 0 1, 0⟩)
+  client.bind (.v4 ⟨.ofParts 127 0 0 2, 0⟩)
+  client.send "ping".toUTF8 (← server.getSockName)
+  if (← waitTimeout (← server.recvTask 100) 1000).isNone then throw (.userError "lost")
+
+instance : ToString Unit := ⟨fun _ => "()"⟩
+#eval ping IO
+#eval IO.println (fuzz (fun _ => ping _) (·.value?.isSome) { network := .hostile }).pretty
+```
+
+Simulated hosts are IP addresses; bind sockets, clients too, to different ones to have several
+(on Linux, all of 127.0.0.0/8 works in `IO` as well).
+
+- `Config.network` sets delay, loss, duplication, buffer sizes, and whether `recv?` returns arbitrary
+  parts of the data. The default is a good network with 1 ms delay; `Network.hostile` is a bad one.
+- Inside a simulation, `Network.cut`, `Network.heal` and `Network.setLink` change links as it runs.
+- TCP stays reliable: loss and cuts cause delay by retransmission, then a timeout. Errors, half-closed
+  connections, resets and backpressure follow Linux: `lake test` runs a list of corner cases on real
+  sockets and in the simulator, and compares them.
 
 ## Porting a program
 
@@ -56,16 +89,20 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 ## Limits
 
 - Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`, `Std.Async`
-  (selectors, sockets, signals), `Std.Channel`, `Broadcast`, `Barrier`, `Notify`, `SharedMutex`,
+  (selectors, signals, DNS, and its monads; sockets have their own interface), `Std.Channel`, `Broadcast`, `Barrier`, `Notify`, `SharedMutex`,
   `RecursiveMutex`, files and processes.
 - Dropping the last reference to a task or promise has no effect in a simulation. In reality it
   cancels the task, or makes the promise's `result?` be `none`.
 - Condition variables never wake spuriously, and `notifyOne` wakes the thread that waited longest.
 - Computation takes no simulated time, and one that diverges between two effects hangs the simulation.
+- Network: links are symmetric and have unlimited bandwidth, there is no multicast, keep-alive or crash
+  of a host, and unknown addresses refuse connections rather than being unreachable. `explore` varies
+  the order of threads, not what the network does; use `fuzz` for that.
 - `explore` does not recognise equivalent schedules, unlike Haskell's `IOSimPOR`.
 
 ## Layout
 
-`Classes` (the interface), `RealIO` (its `IO` instance), `Core` and `Instances` (its `IOSim` instance),
-`Sync` (algorithms of `Std.Sync` over the interface), `Run` (the scheduler), `Explore`.
+`Classes` and `NetClasses` (the interface), `RealIO` (its `IO` instance), `Core` and `Instances` (its `IOSim` instance),
+`Sync` (algorithms of `Std.Sync` over the interface), `Network` (the model of
+TCP and UDP), `Run` (the scheduler), `Explore`.
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.

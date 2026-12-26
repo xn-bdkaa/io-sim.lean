@@ -36,7 +36,7 @@ def counterexample? : ExploreResult α → Option (SimResult α)
 def pretty [ToString α] : ExploreResult α → String
   | .passed n .exhaustive => s!"passed all {n} schedules"
   | .passed n .incomplete => s!"passed {n} schedules, but there are more"
-  | .failed n r => s!"failed after {n} schedules, with schedule {r.schedule}:\n{r.pretty}"
+  | .failed n r => s!"failed after {n} schedules, with seed {r.seed} and schedule {r.schedule}:\n{r.pretty}"
 
 end ExploreResult
 
@@ -83,18 +83,18 @@ where
           { state := s.pick (i + 1), budget := b.budget - 1, steps }
         go d (next :: others ++ todo) count more
 
-/-- Check `prop` on `runs` random schedules. `seed` selects the schedules; `rand` inside the
-program is seeded by `config`. -/
+/-- Check `prop` on `runs` random schedules. Each run also has its own `Config.seed`, starting from
+the one given, so `rand` and the network vary too. To replay a counterexample, pass its `seed` and
+`schedule` to `runSim`. -/
 def fuzz (main : ∀ σ, IOSim σ α) (prop : SimResult α → Bool) (config : Config := {})
-    (runs : Nat := 1000) (seed : Nat := 0) : ExploreResult α :=
-  go runs (mkStdGen seed)
+    (runs : Nat := 1000) : ExploreResult α :=
+  go runs config.seed
 where
-  go : Nat → StdGen → ExploreResult α
+  go : Nat → Nat → ExploreResult α
     | 0, _ => .passed runs .incomplete
-    | n + 1, gen =>
-      let (gen, next) := RandomGen.split gen
+    | n + 1, seed =>
       let r := runWith (fun gen s => randNat gen 0 (s.runq.length - 1)) α
-        config.maxSteps gen (.init main config)
-      if prop r then go n next else .failed (runs - n) r
+        config.maxSteps (mkStdGen seed) (.init main { config with seed })
+      if prop r then go n (seed + 1) else .failed (runs - n) r
 
 end IOSim

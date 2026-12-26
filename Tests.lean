@@ -1,4 +1,5 @@
 import IOSim
+import NetTests
 
 /-! The simulations are checked at build time by `#guard`; `lake test` runs the programs in `IO`
 (some of the results expected there need at least two workers). -/
@@ -293,4 +294,6 @@ def main (args : List String) : IO UInt32 := do
     ← expect "pipe 0" (pipe IO (some 0) 10) (List.range 10),
     ← expect "pipe 3" (pipe IO (some 3) 10) (List.range 10),
     ← expect "closing" (closing IO) (false, some 1, none, false, false)]
-  return if results.all id then 0 else 1
+  let net ← NetTests.main
+  -- `udpSum` leaves a server behind, which would keep the process alive.
+  IO.Process.exit (if net && results.all id then 0 else 1)

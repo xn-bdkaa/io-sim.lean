@@ -1,0 +1,14 @@
+name = "iosim"
+version = "0.1.0"
+defaultTargets = ["IOSim", "Tests"]
+testDriver = "tests"
+
+[[lean_lib]]
+name = "IOSim"
+
+[[lean_lib]]
+name = "Tests"
+
+[[lean_exe]]
+name = "tests"
+root = "Tests"

@@ -1,0 +1,347 @@
+import IOSim.Core
+
+/-!
+# The scheduler
+
+`State.step` performs one effect or one scheduling decision and is a pure, total function. States
+are immutable values, so `IOSim.Explore` can branch from any of them.
+
+By default the thread at the front of the run queue runs next (round robin). A `Schedule` lists
+the decisions that deviate from this, which makes every execution replayable. Time advances only
+when no thread can run.
+
+Like Lean's runtime, tasks run on a pool of workers unless their priority is `dedicated`. A task
+blocked in `wait` lends its worker to others; one that sleeps, or is blocked on a mutex, a condition
+variable or `waitAny`, does not.
+-/
+
+namespace IOSim
+open Internal
+
+/-- At decision `n` (counting points with several runnable threads), run the thread at queue
+position `i`, for each `(n, i)`. -/
+abbrev Schedule := List (Nat × Nat)
+
+structure Config where
+  /-- Size of the worker pool, `LEAN_NUM_THREADS` in reality; `none` is unlimited. -/
+  workers : Option Nat := none
+  /-- Seed for `rand`. -/
+  seed : Nat := 0
+  /-- A Lean process does not exit before all its tasks have finished. If `true`, simulate this:
+  keep running after the main thread has returned. -/
+  awaitTasks : Bool := false
+  maxSteps : Nat := 1000000
+
+inductive EventKind where
+  | op (op : Op)
+  | blocked (op : Op)
+  | println (s : String)
+  | spawn (thread : Nat)
+  | sleep (ms : Nat)
+  | wake
+  | throw (e : String)
+  | finish
+  deriving Repr, BEq
+
+structure Event where
+  /-- Simulated time in nanoseconds. -/
+  time : Nat
+  /-- Thread 0 is the main thread. -/
+  thread : Nat
+  kind : EventKind
+  deriving Repr, BEq
+
+private def threadName (t : Nat) : String := if t == 0 then "main" else s!"task {t}"
+private def showTime (ns : Nat) : String := s!"[{ns / 1000000}ms]"
+
+instance : ToString EventKind where
+  toString
+    | .op o => toString o
+    | .blocked o => s!"blocked: {o}"
+    | .println s => s!"println {s.quote}"
+    | .spawn t => s!"start {threadName t}"
+    | .sleep ms => s!"sleep {ms}ms"
+    | .wake => "wake"
+    | .throw e => s!"throw {e}"
+    | .finish => "finish"
+
+instance : ToString Event where
+  toString e := s!"{showTime e.time} {threadName e.thread}: {e.kind}"
+
+inductive Outcome (α : Type) where
+  | ok (a : α)
+  /-- The main thread ended with an exception. -/
+  | error (e : IO.Error)
+  /-- No thread can ever run again; lists those that have not finished. -/
+  | deadlock (threads : List Nat)
+  /-- The program did something that is undefined behaviour in reality. -/
+  | misuse (thread : Nat) (msg : String)
+  /-- `Config.maxSteps` was reached. -/
+  | outOfSteps
+
+instance [ToString α] : ToString (Outcome α) where
+  toString
+    | .ok a => s!"ok {a}"
+    | .error e => s!"error: {e}"
+    | .deadlock ts => s!"deadlock, stuck: {", ".intercalate (ts.map threadName)}"
+    | .misuse t msg => s!"misuse by {threadName t}: {msg}"
+    | .outOfSteps => "out of steps"
+
+structure SimResult (α : Type) where
+  outcome : Outcome α
+  trace : List Event
+  /-- Simulated time at the end, in nanoseconds. -/
+  time : Nat
+  /-- Pass this to `runSim` to reproduce the execution. -/
+  schedule : Schedule
+  /-- Threads that had not finished when the simulation ended. -/
+  unfinished : List Nat
+
+instance : Inhabited (SimResult α) := ⟨⟨.outOfSteps, [], 0, [], []⟩⟩
+
+def SimResult.value? (r : SimResult α) : Option α :=
+  match r.outcome with
+  | .ok a => some a
+  | _ => none
+
+/-- The lines printed. -/
+def SimResult.stdout (r : SimResult α) : List String :=
+  r.trace.filterMap fun e => match e.kind with
+    | .println s => some s
+    | _ => none
+
+def SimResult.pretty [ToString α] (r : SimResult α) : String :=
+  "\n".intercalate (r.trace.map toString ++ [s!"{showTime r.time} => {r.outcome}"])
+
+namespace Internal
+
+inductive Status where
+  | runnable
+  | blocked (on : List Nat) (lendsWorker : Bool)
+  | sleeping
+  /-- Waiting for a task without having a worker. -/
+  | after (cell : Nat)
+  /-- Waiting for a worker. -/
+  | queued
+  | finished
+  deriving BEq
+
+structure Thread where
+  code : Prog
+  /-- Where the result goes. -/
+  cell : Nat
+  prio : Task.Priority
+  handlers : List (IO.Error → Prog) := []
+  status : Status := .runnable
+
+/-- Invariant: a thread is `runnable` iff it is `current` or in `runq`, and never both. -/
+structure State where
+  config : Config
+  heap : Heap := #[.task none false]
+  threads : Array Thread
+  current : Option Nat := none
+  runq : List Nat := [0]
+  /-- Threads waiting for a worker, oldest first. -/
+  pool : List Nat := []
+  time : Nat := 0
+  /-- Wake-up times and threads, sorted by time. -/
+  timers : List (Nat × Nat) := []
+  gen : StdGen
+  mainResult : Option Any := none
+  /-- Latest first, as is `deviations`. -/
+  trace : List Event := []
+  decisions : Nat := 0
+  deviations : Schedule := []
+
+inductive Step where
+  | more (s : State)
+  | halt (o : Outcome Any) (s : State)
+  /-- Several threads are runnable: continue with `State.pick`. -/
+  | choose (s : State)
+
+namespace State
+
+def init (x : ∀ σ, IOSim σ α) (config : Config) : State :=
+  { config, gen := mkStdGen config.seed
+    threads := #[{ code := mainProg x, cell := 0, prio := .dedicated }] }
+
+def log (s : State) (thread : Nat) (kind : EventKind) : State :=
+  { s with trace := { time := s.time, thread, kind } :: s.trace }
+
+def modify (s : State) (t : Nat) (f : Thread → Thread) : State :=
+  { s with threads := s.threads.modify t f }
+
+def goto (s : State) (t : Nat) (code : Prog) : State := s.modify t ({ · with code })
+
+def unfinished (s : State) : List Nat :=
+  (List.range s.threads.size).filter fun t => s.threads[t]?.any (·.status != .finished)
+
+def result (α : Type) (s : State) (o : Outcome Any) : SimResult α where
+  outcome := match o with
+    | .ok a => match a.get α with
+      | some a => .ok a
+      | none => .outOfSteps
+    | .error e => .error e
+    | .deadlock ts => .deadlock ts
+    | .misuse t msg => .misuse t msg
+    | .outOfSteps => .outOfSteps
+  trace := s.trace.reverse
+  time := s.time
+  schedule := s.deviations.reverse
+  unfinished := s.unfinished
+
+/-- Make a thread that is not runnable so, bypassing the pool. -/
+def wake (s : State) (t : Nat) : State :=
+  { s.modify t ({ · with status := .runnable }) with runq := s.runq ++ [t] }
+
+/-- Start a thread, or queue it for a worker if it needs one. -/
+def start (s : State) (t : Nat) : State :=
+  if s.config.workers.isSome && s.threads[t]?.any (·.prio ≤ Task.Priority.max) then
+    { s.modify t ({ · with status := .queued }) with pool := s.pool ++ [t] }
+  else s.wake t
+
+/-- The value and cancellation flag of a finished task. -/
+def finishedTask? (s : State) (cell : Nat) : Option (Any × Bool) :=
+  match s.heap[cell]? with
+  | some (.task (some v) canceled) => some (v, canceled)
+  | _ => none
+
+/-- Wake the threads that these cells may unblock. -/
+def notify (s : State) (written : List Nat) : State :=
+  if written.isEmpty then s else
+  (List.range s.threads.size).foldl (init := s) fun s t =>
+    match s.threads[t]? with
+    | none => s
+    | some th => match th.status with
+      | .blocked on _ => if on.any written.contains then (s.wake t).log t .wake else s
+      | .after cell =>
+        if !written.contains cell then s else
+        match th.code, s.finishedTask? cell with
+        | .after _ k, some (v, canceled) =>
+          -- The runtime passes cancellation on to dependent tasks.
+          let heap := if !canceled then s.heap else s.heap.modify th.cell fun
+            | .task v _ => .task v true
+            | c => c
+          ({ s with heap }.goto t (k v)).start t
+        | _, _ => s
+      | _ => s
+
+/-- A free worker takes the oldest thread among those of the highest priority. -/
+def assignWorker? (s : State) : Option State := do
+  let workers ← s.config.workers
+  let first ← s.pool.head?
+  let busy := s.threads.foldl (init := 0) fun n th =>
+    let holdsWorker := th.prio ≤ Task.Priority.max && match th.status with
+      | .runnable | .sleeping | .blocked _ false => true
+      | _ => false
+    if holdsWorker then n + 1 else n
+  guard (busy < workers)
+  let prio t := (s.threads[t]?.map (·.prio)).getD 0
+  let t := s.pool.foldl (fun best t => if prio t > prio best then t else best) first
+  return { s with pool := s.pool.erase t }.wake t
+
+def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
+  let s := (s.log t .finish).modify t ({ · with status := .finished, handlers := [] })
+  let s := { s with current := none, mainResult := if t == 0 then some r else s.mainResult }
+  let s := { s with heap := s.heap.modify th.cell fun
+    | .task _ canceled => .task (some r) canceled
+    | c => c }
+  let s := s.notify [th.cell]
+  match s.mainResult with
+  | some r => if !s.config.awaitTasks || s.unfinished.isEmpty then .halt (.ok r) s else .more s
+  | none => .more s
+
+/-- Perform one effect of the current thread. -/
+def exec (s : State) (t : Nat) (th : Thread) : Step :=
+  match th.code with
+  | .finish r => s.finish t th r
+  | .throw e =>
+    let s := s.log t (.throw (toString e))
+    match th.handlers with
+    | h :: handlers => .more <| s.modify t ({ · with code := h e, handlers })
+    | [] => .halt (.error e) s
+  | .pushHandler h body =>
+    .more <| s.modify t ({ · with code := body (), handlers := h :: th.handlers })
+  | .popHandler k => .more <| s.modify t ({ · with code := k (), handlers := th.handlers.tail })
+  | .atomic op act => match act { thread := t, cell := th.cell } s.heap with
+    | .done heap next written visible =>
+      let s := (({ s with heap }.goto t next).log t (.op op)).notify written
+      .more (if visible then { s with current := none, runq := s.runq ++ [t] } else s)
+    | .block on lendsWorker =>
+      let s := (s.log t (.blocked op)).modify t ({ · with status := .blocked on lendsWorker })
+      .more { s with current := none }
+    | .misuse msg => .halt (.misuse t msg) (s.log t (.op op))
+  | .spawn prio child k =>
+    let (c, cell) := (s.threads.size, s.heap.size)
+    let s := (s.goto t (k cell)).log t (.spawn c)
+    let new : Thread := { code := child, cell, prio, status := .queued }
+    let s := { s with
+      heap := s.heap.push (.task none false), threads := s.threads.push new
+      -- The parent stays in front, but at this point the child may run first.
+      current := none, runq := t :: s.runq }
+    match child with
+    | .after dep k => match s.finishedTask? dep with
+      | some (v, _) => .more ((s.goto c (k v)).start c)
+      | none => .more (s.modify c ({ · with status := .after dep }))
+    | _ => .more (s.start c)
+  | .after dep k => match s.finishedTask? dep with
+    | some (v, _) => .more (s.goto t (k v))
+    | none => .more { s.modify t ({ · with status := .after dep }) with current := none }
+  | .sleep ms k =>
+    let time := s.time + ms * 1000000
+    let (before, after) := s.timers.span (·.1 ≤ time)
+    let s := (s.log t (.sleep ms)).modify t ({ · with code := k (), status := .sleeping })
+    .more { s with current := none, timers := before ++ (time, t) :: after }
+  | .now k => .more (s.goto t (k s.time))
+  | .rand lo hi k =>
+    let (n, gen) := randNat s.gen lo hi
+    .more ({ s with gen }.goto t (k n))
+  | .println msg k => .more ((s.goto t (k ())).log t (.println msg))
+
+/-- Run the thread at queue position `i`. -/
+def pick (s : State) (i : Nat) : State :=
+  { s with
+    current := s.runq[i]?
+    runq := s.runq.eraseIdx i
+    decisions := s.decisions + 1
+    deviations := if i == 0 then s.deviations else (s.decisions, i) :: s.deviations }
+
+def step (s : State) : Step :=
+  match s.current with
+  | some t => match s.threads[t]? with
+    | some th => s.exec t th
+    | none => .more { s with current := none }
+  | none =>
+    if let some s := s.assignWorker? then .more s else
+    -- Sleepers due at this very instant all wake before any thread runs.
+    let due := s.timers.head?.any fun (time, _) => s.runq.isEmpty || time ≤ s.time
+    match due, s.timers, s.runq with
+    | true, (time, t) :: timers, _ => .more ({ s with time, timers }.wake t |>.log t .wake)
+    | _, _, [] => .halt (.deadlock s.unfinished) s
+    | _, _, [t] => .more { s with current := some t, runq := [] }
+    | _, _, _ => .choose s
+
+end State
+
+/-- Run to the end, resolving scheduling decisions with `choose`. -/
+def runWith (choose : χ → State → Nat × χ) (α : Type) : Nat → χ → State → SimResult α
+  | 0, _, s => s.result α .outOfSteps
+  | n + 1, c, s => match s.step with
+    | .more s => runWith choose α n c s
+    | .halt o s => s.result α o
+    | .choose s =>
+      let (i, c) := choose c s
+      runWith choose α n c (s.pick i)
+
+end Internal
+
+/-- Run a simulation. This is a pure, total function: the same arguments give the same result. -/
+def runSim (main : ∀ σ, IOSim σ α) (config : Config := {}) (schedule : Schedule := []) :
+    SimResult α :=
+  runWith (χ := Schedule) (α := α) (fun
+    | [], _ => (0, [])
+    | (n, i) :: rest, s =>
+      if n == s.decisions then (if i < s.runq.length then i else 0, rest) else (0, (n, i) :: rest))
+    config.maxSteps schedule (.init main config)
+
+end IOSim

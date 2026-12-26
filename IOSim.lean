@@ -8,6 +8,7 @@ import IOSim.SystemClasses
 import IOSim.ProcessClasses
 import IOSim.Lifted
 import IOSim.Sync
+import IOSim.Timer
 import IOSim.RealIO
 import IOSim.Core
 import IOSim.Instances

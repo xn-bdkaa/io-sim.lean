@@ -46,10 +46,10 @@ inductive NameOp where
 /-- All paths, including those below directories. -/
 abbrev Names := List (String × Nat)
 
-/-- The directory a path is in. The names `.` and `/` stand for themselves. -/
+/-- The directory that an absolute path is in. -/
 def directory (path : String) : String :=
   let d := (FilePath.mk path).parent.elim "" (·.toString)
-  if d.isEmpty then "." else d
+  if d.isEmpty then "/" else d
 
 def below (dir path : String) : Bool := path.startsWith (dir ++ "/")
 

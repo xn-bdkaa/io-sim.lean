@@ -1,3 +1,16 @@
+/-
+Adapted from Std/Async/Basic.lean, Init/System/IO.lean (`waitAny'`, `mapTasks`), and the files
+Mutex, RecursiveMutex and SharedMutex in Std/Sync of Lean 4 (https://github.com/leanprover/lean4),
+Copyright (c) 2022 Microsoft Corporation. All rights reserved.
+Copyright (c) 2024-2025 Lean FRO, LLC. All rights reserved.
+Copyright (c) 2017 Microsoft Corporation. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSES/Apache-2.0.txt.
+Authors: Gabriel Ebner, Henrik Böving, Sofia Rodrigues, Mac Malone,
+Luke Nelson, Jared Roesch, Leonardo de Moura, Sebastian Ullrich
+
+Changed to work over the classes of this library instead of `IO`; the classes are new.
+-/
+
 import Init.System.Promise
 
 /-!
@@ -57,6 +70,7 @@ class MonadConc (m : Type → Type) extends
   cancel : Task α → m Unit
   checkCanceled : m Bool
   hasFinished : Task α → m Bool
+  getTaskState : Task α → m IO.TaskState
   -- Promises
   Promise : Type → Type
   newPromise : [Nonempty α] → m (Promise α)
@@ -74,7 +88,7 @@ class MonadConc (m : Type → Type) extends
 namespace Conc
 
 -- Operations that need no namespace of their own; they mirror `IO.*`.
-export MonadConc (mkRef wait cancel checkCanceled hasFinished sleep sleepTask monoNanosNow rand println)
+export MonadConc (mkRef wait cancel checkCanceled hasFinished getTaskState sleep sleepTask monoNanosNow rand println)
 
 abbrev Ref (m : Type → Type) [MonadConc m] (α : Type) : Type := MonadConc.Ref m α
 abbrev BaseMutex (m : Type → Type) [MonadConc m] : Type := MonadConc.BaseMutex m
@@ -176,6 +190,14 @@ def result? (p : Promise m α) : Conc.Task m (Option α) := MonadConc.promiseRes
 def result! (p : Promise m α) : Conc.Task m α := MonadConc.promiseResult! p
 def isResolved (p : Promise m α) : m Bool := hasFinished p.result?
 end Promise
+
+/-- Compute something in a new task. This takes the place of `_root_.Task.spawn`, which a simulation cannot
+see. Use `wait` instead of `Task.get`. -/
+protected def Task.spawn (f : Unit → α) (prio := Task.Priority.default) : m (Conc.Task m α) := do
+  let _ : Nonempty α := ⟨f ()⟩
+  let p : Promise m α ← Promise.new
+  discard (asTask (do p.resolve (f ())) prio)
+  return p.result!
 
 /-! ## `Mutex` -/
 

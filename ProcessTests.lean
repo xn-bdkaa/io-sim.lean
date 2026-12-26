@@ -38,6 +38,17 @@ def child : List String → m UInt32
     eprintln "done"
     return 0
   | ["env"] => do println s!"{← getEnv "A"} {← getEnv "B"}"; return 0
+  | ["nap"] => do sleep 1000; return 0
+  | ["family", cmd] => do
+    let c ← Process.spawn { cmd, args := #["child", "nap"] }
+    println "ready"; flushStdout
+    c.wait
+  | ["cwd"] => do println s!"{← call .getCwd}"; return 0
+  | ["setenv"] => do
+    call (.setEnvVar "A" "5"); call (.setEnvVar "B" "6"); call (.unsetEnvVar "B")
+    println s!"{← getEnv "A"} {← getEnv "B"}"
+    return 0
+  | ["parent"] => do println s!"{(← call .getParentId).toUInt64}"; return 0
   | ["sigterm"] => do
     let w : Signal.Waiter m ← Signal.Waiter.mk .sigterm false
     let t ← w.waitTask
@@ -114,6 +125,21 @@ def parent (cmd : String) : m (List String) := do
   show_ "  not inherited" (do
     let e := { args ["env"] with env := #[("B", some "2")], inheritEnv := false }
     quote (Process.run e))
+  show_ "change the environment" (all ["setenv"])
+  show_ "working directory" (Process.run { args ["cwd"] with cwd := some "/" })
+  show_ "  missing" (Process.run { args ["cwd"] with cwd := some "/no/such" })
+  show_ "parent" (do
+    let id ← Process.run (args ["parent"])
+    return id.trimAscii.toString == toString (← call .getId).toUInt64)
+  -- The grandchild has the pipe as well, so its end tells when both are gone.
+  for setsid in [false, true] do
+    let c ← Process.spawn { args ["family", cmd] with stdout := .piped, setsid }
+    show_ s!"kill a family, setsid {setsid}" (quote c.stdout.getLine)
+    let t ← monoMsNow
+    c.kill
+    show_ "  code" c.wait
+    discard c.stdout.readBinToEnd
+    show_ "  all gone at once" (do return decide ((← monoMsNow) - t < 500))
   show_ "nested" (all ["nested", cmd])
   show_ "orphan" (all ["orphan", cmd])
   show_ "run, failing" (Process.run (args ["throw"]))

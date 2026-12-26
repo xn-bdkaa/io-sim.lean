@@ -132,7 +132,7 @@ def create (host : Nat) (x : Proc) : M Nat := do
   return p
 
 /-- A child of the current process, and the numbers of the parent's handles for its pipes. -/
-def spawn (args : IO.Process.SpawnArgs) :
+def spawn (args : IO.Process.SpawnArgs) (cwd : Option String := none) :
     M (Nat × Option Nat × Option Nat × Option Nat) := do
   let w ← get
   let parent ← proc w.process
@@ -151,7 +151,10 @@ def spawn (args : IO.Process.SpawnArgs) :
   let (stderr, e) ← connect args.stderr parent.stderr false
   let env := args.env.foldl (init := if args.inheritEnv then parent.env else []) fun env (name, v) =>
     (v.map ((name, ·))).toList ++ env.filter (·.1 != name)
-  return (← create w.host { stdin, stdout, stderr, env }, i, o, e)
+  let child : Proc := {
+    stdin, stdout, stderr, env, cwd := cwd.getD parent.cwd, parent := w.process, title := args.cmd
+    priority := parent.priority, group := if args.setsid then some w.procs.size else parent.group }
+  return (← create w.host child, i, o, e)
 
 /-- The process ends, and the operating system cleans up after it. `flush` if it ends by itself. -/
 def finish (p : Nat) (code : UInt32) (flush : Bool) : M Unit := do
@@ -185,6 +188,15 @@ def kill (p : Nat) : M (List Nat) := do
   if (← proc p).ended then return []
   finish p 137 (flush := false)
   return [p]
+
+/-- What `Child.kill` does: if the child has started a group, everyone in it gets the signal. -/
+def killChild (p : Nat) (force : Bool) : M (List Nat) := do
+  let procs := (← get).procs
+  let targets := if (← proc p).group != some p then [p] else
+    (List.range procs.size).filter fun q => procs[q]!.group == some p
+  let mut ended := []
+  for q in targets do ended := ended ++ (← if force then kill q else signal q .sigterm)
+  return ended
 
 /-- The host loses its power. Returns all its processes. -/
 def powerOff (host : Nat) : M (List Nat) := do

@@ -1,3 +1,13 @@
+/-
+Adapted from Std/Async/ContextAsync.lean and the files Barrier, Broadcast, CancellationContext,
+CancellationToken, Channel, Notify, Semaphore and StreamMap in Std/Sync of Lean 4 (https://github.com/leanprover/lean4),
+Copyright (c) 2025-2026 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSES/Apache-2.0.txt.
+Authors: Henrik Böving, Sofia Rodrigues
+
+Changed to work over the classes of this library instead of `IO`, and rewritten in part.
+-/
+
 import Init.Data.Queue
 import Std.Data.TreeMap
 import Std.Data.TreeSet

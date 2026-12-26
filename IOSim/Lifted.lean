@@ -63,6 +63,7 @@ local macro "lift_instances " n:term " via " up:term : command => `(
     udpSockName s := $up (MonadNet.udpSockName s)
     udpPeerName s := $up (MonadNet.udpPeerName s)
     getAddrInfoTask h s f := $up (MonadNet.getAddrInfoTask h s f)
+    getNameInfoTask a := $up (MonadNet.getNameInfoTask a)
 
   instance [MonadFS m] : MonadFS $n where
     Handle := MonadFS.Handle m
@@ -92,6 +93,7 @@ local macro "lift_instances " n:term " via " up:term : command => `(
     syncPath p := $up (MonadFS.syncPath p)
 
   instance [MonadSystem m] : MonadSystem $n where
+    call c := $up (MonadSystem.call c)
     print s := $up (MonadSystem.print s)
     eprint s := $up (MonadSystem.eprint s)
     flushStdout := $up MonadSystem.flushStdout

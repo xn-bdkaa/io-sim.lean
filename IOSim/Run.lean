@@ -34,6 +34,7 @@ structure Config where
   stdin : List String := []
   /-- The environment variables. -/
   env : List (String × String) := []
+  machine : Machine := {}
   /-- The programs that can be run as child processes, by the name of the command. -/
   programs : List (String × Program) := []
   /-- The wall clock at the start, in milliseconds since 1970. -/
@@ -207,7 +208,7 @@ def init (x : ∀ σ, IOSim σ α) (config : Config) : State :=
   let (gen, netGen) := RandomGen.split (mkStdGen config.seed)
   { config, gen, net := { config := config.network, gen := netGen }
     env := {
-      startTime := config.startTime, stdin := config.stdin, dns := config.dns }
+      startTime := config.startTime, stdin := config.stdin, dns := config.dns, machine := config.machine }
     procs := #[{ env := config.env }]
     threads := #[{ code := mainProg x, cell := 0, prio := .dedicated }] }
 
@@ -448,6 +449,14 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
         if error then { p with errBuffer := p.errBuffer ++ data }
         else { p with outBuffer := p.outBuffer ++ data }
       .more (({ s with procs }.touch .world true).goto t (k (error || p.outBuffer.size + data.size ≥ 4096)))
+  | .taskState cell k =>
+    let state : IO.TaskState := if (s.finishedTask? cell).isSome then .finished else
+      match (s.threads.find? (·.cell == cell)).map Thread.status with
+      | some (.after _) | some .queued => .waiting
+      -- A promise counts as running.
+      | _ => .running
+    let s := ((s.goto t (k state)).log t (.op { name := "getTaskState", cell })).touch .everything true
+    .more { s with current := none, runq := s.runq ++ [t] }
   | .exit code =>
     let s := (s.log t (.op { name := s!"exit with code {code}" })).touch .everything true
     if th.process == 0 then .halt (.exited code) s else

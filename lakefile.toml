@@ -1,7 +1,7 @@
 name = "iosim"
 version = "0.1.0"
-license = "MIT"
-licenseFiles = ["LICENSE"]
+license = "MIT AND Apache-2.0"
+licenseFiles = ["LICENSE", "LICENSES/Apache-2.0.txt"]
 defaultTargets = ["IOSim", "Tests"]
 testDriver = "tests"
 

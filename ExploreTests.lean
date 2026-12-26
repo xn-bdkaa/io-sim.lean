@@ -24,12 +24,13 @@ inductive Action where
   | child (r : Nat) | chain (r : Nat)
   | append (f n : Nat) | readFile (f : Nat) | rename
   | udpSend (s n : Nat) | udpRecv (s : Nat)
+  | awaitTask (t : Nat) | taskDone (t : Nat) | state (t : Nat)
   | throw
   deriving Repr
 
 def pick (n : Nat) : StateM StdGen Nat := modifyGet (randNat · 0 (n - 1))
 
-def kinds : Nat := 35
+def kinds : Nat := 38
 
 def randomAction (kind : Nat) : StateM StdGen Action := do
   -- Mostly the same one, so that tasks get in each other's way.
@@ -49,6 +50,7 @@ def randomAction (kind : Nat) : StateM StdGen Action := do
   | 27 => return .child i | 28 => return .chain i
   | 29 => return .append i n | 30 => return .readFile i | 31 => return .rename
   | 32 => return .udpSend i n | 33 => return .udpRecv i
+  | 34 => return .awaitTask i | 35 => return .taskDone i | 36 => return .state i
   | _ => return .throw
 
 /-- What tasks share. -/
@@ -148,6 +150,10 @@ def act (e : Shared σ) (note : String → IOSim σ Unit) : Action → IOSim σ 
   | .udpRecv s => do
     let r ← waitTimeout (← (e.socket (s == 1)).recvTask 100) 5
     note (toString (r.map (·.1.size)))
+  | .awaitTask t => do
+    if let some t := (← e.tasks.get)[t]? then note (toString (← wait t).toBool)
+  | .taskDone t => do if let some t := (← e.tasks.get)[t]? then note (toString (← hasFinished t))
+  | .state t => do if let some t := (← e.tasks.get)[t]? then note (toString (← getTaskState t))
   | .throw => throw (.userError "thrown")
 
 /-- Run a program: one list of actions for each task. Everything a task finds out goes to a list of
@@ -228,13 +234,16 @@ def compare (program : List (List Action)) (config : Config) (limit : Nat) : Ver
     | _, _ => .different ["the reduced search did not finish"] []
   | _ => .tooLarge
 
-/-- The actions of a program are of a few kinds that belong together: first some that are close in the
-list above, and sometimes any others. -/
+/-- The actions of a program are of a few kinds, so that they have to do with each other: either some that
+are close in the list above, and sometimes any others, or three of any kind. -/
 def randomProgram (tasks actions seed : Nat) : List (List Action) :=
   let all : StateM StdGen (List (List Action)) := do
     let base ← pick kinds
+    let any := #[← pick kinds, ← pick kinds, ← pick kinds]
+    let mixed := (← pick 2) == 0
     (List.replicate tasks (List.replicate actions ())).mapM fun l => l.mapM fun _ => do
-      let kind ← if (← pick 4) == 0 then pick kinds else pure ((base + (← pick 4)) % kinds)
+      let kind ← if mixed then return (← randomAction any[(← pick 3)]!)
+        else if (← pick 4) == 0 then pick kinds else pure ((base + (← pick 4)) % kinds)
       randomAction kind
   (all.run (mkStdGen seed)).1
 

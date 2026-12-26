@@ -1,3 +1,12 @@
+/-
+Adapted from Std/Async/Select.lean and Std/Async/Timer.lean of Lean 4 (https://github.com/leanprover/lean4),
+Copyright (c) 2024-2025 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSES/Apache-2.0.txt.
+Authors: Henrik Böving
+
+Changed to work over the classes of this library instead of `IO`, and rewritten in part.
+-/
+
 import IOSim.Classes
 
 /-!
@@ -115,30 +124,4 @@ def Selector.sleep (ms : UInt32) : Selector m Unit where
     chainTask (← sleepTask ms) fun _ => w.race (pure ()) (·.resolve (.ok ()))
   unregisterFn := pure ()
 
-/-- Ticks at multiples of a duration since the first one. -/
-structure Interval (m : Type → Type) [MonadConc m] where
-  private mk ::
-  private ms : Nat
-  /-- The time of the first tick, counted in milliseconds. -/
-  private start : Ref m (Option Nat)
-
-namespace Interval
-
-/-- Does not start the clock yet. -/
-def new (ms : Nat) (_ : 0 < ms := by decide) : m (Interval m) := return ⟨ms, ← mkRef none⟩
-
-/-- The first tick comes at once, and each later one at the next multiple of the duration. Ticks that
-nobody waited for are left out. -/
-def tick (i : Interval m) : m Unit := do
-  let now ← monoMsNow
-  match ← i.start.get with
-  | none => i.start.set now
-  | some start => sleep (i.ms - (now - start) % i.ms).toUInt32
-
-/-- Count from now, if the clock has started. -/
-def reset (i : Interval m) : m Unit := do
-  let now ← monoMsNow
-  i.start.modify (·.map fun _ => now)
-
-end Interval
 end Conc

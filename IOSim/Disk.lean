@@ -13,7 +13,7 @@ be found under its new name, but empty.
 `syncPath` takes 1 to 10 ms and has its effect at the end, so that a crash can come in between. All
 other operations take no time.
 
-The directories `.` and `/` always exist. Links and `..` in paths are not understood.
+The directories `/` and `/work`, where processes start, always exist. There are no symbolic links.
 -/
 
 namespace IOSim
@@ -62,8 +62,23 @@ def nameOp (op : NameOp) : M Unit := modifyDisk fun d => { d with
 
 /-! ## Names -/
 
-def key (path : FilePath) : String := path.normalize.toString
-def isRoot (key : String) : Bool := key == "." || key == "/" || key == ""
+/-- The directory in which processes start. -/
+def home : String := "/work"
+
+/-- Make a path absolute, and remove `.`, `..` and the like. -/
+def absolute (cwd : String) (path : FilePath) : String :=
+  let path := if path.isAbsolute then path.toString else cwd ++ "/" ++ path.toString
+  let parts := (path.splitOn "/").foldl (init := []) fun parts part => match part with
+    | "" | "." => parts
+    | ".." => parts.tail
+    | part => part :: parts
+  "/" ++ "/".intercalate parts.reverse
+
+/-- The absolute path, by which files are known. -/
+def key (path : FilePath) : M String := do
+  let w ← get
+  return absolute ((w.procs[w.process]?.map (·.cwd)).getD home) path
+def isRoot (key : String) : Bool := key == home || key == "/"
 
 inductive Found where
   | nothing
@@ -71,9 +86,9 @@ inductive Found where
   | directory
 
 def find (path : FilePath) : M Found := do
-  if isRoot (key path) then return .directory
+  if isRoot (← key path) then return .directory
   let d ← disk
-  return match d.names.lookup (key path) with
+  return match d.names.lookup (← key path) with
     | none => .nothing
     | some i => if d.files[i]!.isDir then .directory else .file i
 
@@ -81,24 +96,25 @@ def exists_ (path : FilePath) : M Bool := return !(← find path) matches .nothi
 
 /-- Fail unless the path is in a directory. `name` is the one to report. -/
 def checkParent (path : FilePath) (name := path.toString) : E Unit := do
-  let mut dir := directory (key path)
+  let mut dir := directory (← key path)
   -- The first directory that exists decides about the error.
   while !isRoot dir do
     match ← find dir with
     | .file _ => throw (Errno.notDirectory name)
-    | .directory => if dir == directory (key path) then return else throw (Errno.noSuchFile name)
+    | .directory => if dir == directory (← key path) then return else throw (Errno.noSuchFile name)
     | .nothing => dir := directory dir
-  if !isRoot (directory (key path)) then throw (Errno.noSuchFile name)
+  if !isRoot (directory (← key path)) then throw (Errno.noSuchFile name)
 
 def create (path : FilePath) (isDir := false) : M Nat := do
   let i := (← disk).files.size
   let modified ← Net.wallClock
   modifyDisk fun d => { d with files := d.files.push { isDir, modified } }
-  nameOp (.set (key path) i)
+  nameOp (.set (← key path) i)
   return i
 
-def children (dir : FilePath) : M (List String) :=
-  return (← disk).names.map (·.1) |>.filter (directory · == key dir)
+def children (dir : FilePath) : M (List String) := do
+  let dir ← key dir
+  return (← disk).names.map (·.1) |>.filter (directory · == dir)
 
 def pair (a b : FilePath) : String := s!"{a} and/or {b}"
 
@@ -107,16 +123,16 @@ def rename (old new : FilePath) (replace := true) : E Unit := do
   checkParent old both
   if (← find old) matches .nothing then throw (Errno.noSuchFile both)
   checkParent new both
-  if below (key old) (key new) then
+  if below (← key old) (← key new) then
     throw (.invalidArgument both 22 "invalid argument")
   if !replace && (← exists_ new) then throw (Errno.fileExists both)
-  if key old == key new then return
+  if (← key old) == (← key new) then return
   match ← find old, ← find new with
   | .file _, .directory => throw (Errno.isDirectory both)
   | .directory, .file _ => throw (Errno.notDirectory both)
   | .directory, .directory => if !(← children new).isEmpty then throw Errno.notEmpty
   | _, _ => pure ()
-  nameOp (.rename (key old) (key new))
+  nameOp (.rename (← key old) (← key new))
 
 def hardLink (orig link : FilePath) : E Unit := do
   checkParent orig
@@ -126,14 +142,14 @@ def hardLink (orig link : FilePath) : E Unit := do
   | .file i =>
     if ← exists_ link then throw (Errno.fileExists orig.toString)
     checkParent link orig.toString
-    nameOp (.set (key link) i)
+    nameOp (.set (← key link) i)
 
 def removeFile (path : FilePath) : E Unit := do
   checkParent path
   match ← find path with
   | .nothing => throw (Errno.noSuchFile path.toString)
   | .directory => throw (Errno.isDirectory path.toString)
-  | .file _ => nameOp (.remove (key path))
+  | .file _ => nameOp (.remove (← key path))
 
 def createDir (path : FilePath) : E Unit := do
   if ← exists_ path then throw (Errno.fileExists path.toString)
@@ -147,7 +163,7 @@ def removeDir (path : FilePath) : E Unit := do
   | .file _ => throw (Errno.notDirectory path.toString)
   | .directory =>
     if !(← children path).isEmpty then throw Errno.notEmpty
-    nameOp (.remove (key path))
+    nameOp (.remove (← key path))
 
 def readDir (path : FilePath) : E (Array IO.FS.DirEntry) := do
   checkParent path
@@ -169,7 +185,15 @@ def metadata (path : FilePath) : E IO.FS.Metadata := do
   match ← find path with
   | .nothing => throw (Errno.noSuchFile path.toString)
   | .file i => return info .file d.files[i]! (d.names.filter (·.2 == i)).length
-  | .directory => return info .dir ((d.names.lookup (key path)).map (d.files[·]!) |>.getD {}) 1
+  | .directory => return info .dir ((d.names.lookup (← key path)).map (d.files[·]!) |>.getD {}) 1
+
+/-- The absolute path of a directory, to work in it. -/
+def enter (path : FilePath) : E String := do
+  checkParent path
+  match ← find path with
+  | .nothing => throw (Errno.noSuchFile path.toString)
+  | .file _ => throw (Errno.notDirectory path.toString)
+  | .directory => key path
 
 /-! ## Handles -/
 
@@ -288,8 +312,9 @@ def syncPath (path : FilePath) : E Unit := do
   match ← find path with
   | .nothing => throw (Errno.noSuchFile path.toString)
   | .file i => modifyFile i fun f => { f with durable := f.data, pending := [] }
-  | .directory => modifyDisk fun d =>
-    let dir := if isRoot (key path) && key path != "/" then "." else key path
+  | .directory =>
+    let dir ← key path
+    modifyDisk fun d =>
     let (now, later) := d.pendingNames.partition (·.directories.contains dir)
     { d with durableNames := now.foldl NameOp.apply d.durableNames, pendingNames := later }
 

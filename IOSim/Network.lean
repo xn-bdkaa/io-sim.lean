@@ -1,5 +1,8 @@
 import Std.Net.Addr
 import Std.Async.Signal
+import Std.Async.DNS
+import Std.Async.System
+import Std.Async.Process
 import IOSim.Heap
 import IOSim.DiskData
 import IOSim.ProcessData
@@ -49,6 +52,20 @@ structure Network where
 def Network.hostile : Network where
   link := { minDelay := 100, maxDelay := 50000, loss := 10, duplicate := 10 }
   splitReads := true
+
+/-- What programs find out about the machine they run on. -/
+structure Machine where
+  system : Std.Async.System.OSInfo :=
+    { name := "Linux", release := "6.0", version := "simulated", machine := "x86_64" }
+  cpus : Array Std.Async.System.CPUInfo := .replicate 4 { model := "simulated", speed := 1000, times := default }
+  user : Std.Async.System.SystemUser :=
+    { username := "user", userId := some ⟨1000⟩, groupId := some ⟨1000⟩, shell := some "/bin/sh"
+      homeDir := some "/work" }
+  groups : List Std.Async.System.GroupInfo := [{ groupName := "user", groupId := ⟨1000⟩, members := #[] }]
+  /-- In bytes, and always the same. -/
+  totalMemory : UInt64 := 8589934592
+  freeMemory : UInt64 := 4294967296
+  deriving Inhabited
 
 /-! ## Errors, as `Std.Async` reports them on Linux -/
 
@@ -177,6 +194,7 @@ inductive NetEvent where
   | timer (cell : Nat)
   /-- The answer to a question about a name. -/
   | resolved (cell : Nat) (answer : Except IO.Error (Array IPAddr))
+  | named (cell : Nat) (answer : Std.Async.DNS.NameInfo)
 
 structure SignalWaiter where
   process : Nat
@@ -216,6 +234,7 @@ structure Environment where
   startTime : Nat
   stdin : List String
   dns : List (String × Array IPAddr)
+  machine : Machine
 
 /-- What an action on the network, a disk, or the rest of the system works on. -/
 structure World where
@@ -836,6 +855,18 @@ def getAddrInfo (host : String) (family : Option AddressFamily) : M Nat := do
   schedule ((← get).now + 1000000) (.resolved cell r)
   return cell
 
+/-- Services that everyone knows. -/
+def services : List (UInt16 × String) := [(21, "ftp"), (22, "ssh"), (23, "telnet"), (25, "smtp"),
+  (53, "domain"), (80, "http"), (110, "pop3"), (123, "ntp"), (143, "imap"), (443, "https")]
+
+def getNameInfo (a : SocketAddress) : M Nat := do
+  let host := (← get).env.dns.find? fun (_, addrs) => addrs.contains a.ipAddr
+  let cell ← newCell
+  schedule ((← get).now + 1000000) (.named cell {
+    host := host.elim (toString a.ipAddr) (·.1)
+    service := (services.lookup a.port).getD (toString a.port) })
+  return cell
+
 def startTimer (ms : Nat) : M Nat := do
   let cell ← newCell
   schedule ((← get).now + ms * 1000000) (.timer cell)
@@ -919,6 +950,7 @@ def handle : NetEvent → M Unit
   | .datagram src dst data => datagram src dst data
   | .timer cell => resolve cell (.ok ())
   | .resolved cell r => resolve cell r
+  | .named cell r => resolve cell (.ok r)
 
 end Net
 end Internal

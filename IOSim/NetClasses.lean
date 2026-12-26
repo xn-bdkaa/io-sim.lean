@@ -1,4 +1,5 @@
 import Std.Net.Addr
+import Std.Async.DNS
 import IOSim.Select
 
 /-!
@@ -46,6 +47,7 @@ class MonadNet (m : Type → Type) [MonadConc m] where
   udpPeerName : UdpSocket → m SocketAddress
   getAddrInfoTask : (host service : String) → Option AddressFamily →
     m (MonadConc.Task m (Except IO.Error (Array IPAddr)))
+  getNameInfoTask : SocketAddress → m (MonadConc.Task m (Except IO.Error Std.Async.DNS.NameInfo))
 
 namespace Conc
 variable {m : Type → Type} [MonadConc m]
@@ -124,4 +126,8 @@ end UDP
 def DNS.getAddrInfo (host service : String) (family : Option AddressFamily := none) :
     m (Array IPAddr) := do
   waitOk (← MonadNet.getAddrInfoTask host service family)
+
+/-- Look up the names of a host and a service, or write them as numbers if they have none. -/
+def DNS.getNameInfo (address : SocketAddress) : m Std.Async.DNS.NameInfo := do
+  waitOk (← MonadNet.getNameInfoTask address)
 end Conc

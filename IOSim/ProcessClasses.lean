@@ -1,3 +1,12 @@
+/-
+Adapted from Init/System/IO.lean (`IO.Process.binOutput` and `output`) of Lean 4 (https://github.com/leanprover/lean4),
+Copyright (c) 2017 Microsoft Corporation. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSES/Apache-2.0.txt.
+Authors: Luke Nelson, Jared Roesch, Leonardo de Moura, Sebastian Ullrich, Mac Malone, Henrik Böving
+
+Changed to work over the classes of this library instead of `IO`; the rest is new.
+-/
+
 import IOSim.FSClasses
 import IOSim.SystemClasses
 

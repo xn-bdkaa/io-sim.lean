@@ -1,6 +1,8 @@
 import Std.Async.TCP
 import Std.Async.DNS
 import Std.Async.Timer
+import Std.Async.System
+import Std.Async.Process
 import Std.Sync.SharedMutex
 import Std.Sync.RecursiveMutex
 import Std.Async.UDP
@@ -53,6 +55,7 @@ instance : MonadConc IO where
   cancel t := IO.cancel t
   checkCanceled := IO.checkCanceled
   hasFinished t := IO.hasFinished t
+  getTaskState t := IO.getTaskState t
   Promise := IO.Promise
   newPromise := IO.Promise.new
   resolvePromise p a := p.resolve a
@@ -115,6 +118,7 @@ instance : MonadNet IO where
   udpSockName s := s.getSockName
   udpPeerName s := s.getPeerName
   getAddrInfoTask h s f := (DNS.getAddrInfo h s f).toIO
+  getNameInfoTask a := (DNS.getNameInfo a).toIO
 
 instance : MonadFS IO where
   Handle := IO.FS.Handle
@@ -144,7 +148,36 @@ instance : MonadFS IO where
   syncPath p := do
     let _ ← IO.Process.run { cmd := "sync", args := #["--", p.toString] }
 
+open Std.Async Std.IO in
+private def callSystem : Conc.SystemCall α → IO α
+  | .getSystemInfo => System.getSystemInfo
+  | .getCPUInfo => System.getCPUInfo
+  | .getUpTime => System.getUpTime
+  | .getHostName => System.getHostName
+  | .getHomeDir => System.getHomeDir
+  | .getTmpDir => System.getTmpDir
+  | .getCurrentUser => System.getCurrentUser
+  | .getGroup id => System.getGroup id
+  | .getEnvironment => Std.Internal.UV.System.osEnviron
+  | .setEnvVar name value => System.setEnvVar name value
+  | .unsetEnvVar name => System.unsetEnvVar name
+  | .getCwd => Process.getCwd
+  | .setCwd path => Process.setCwd path
+  | .getId => Process.getId
+  | .getParentId => Process.getParentId
+  | .getProcessTitle => Process.getProcessTitle
+  | .setProcessTitle title => Process.setProcessTitle title
+  | .getPriority pid => Process.getPriority pid
+  | .setPriority pid priority => Process.setPriority pid priority
+  | .getExecutablePath => Process.getExecutablePath
+  | .getResourceUsage => Process.getResourceUsage
+  | .freeMemory => Process.freeMemory
+  | .totalMemory => Process.totalMemory
+  | .constrainedMemory => Process.constrainedMemory
+  | .availableMemory => Process.availableMemory
+
 instance : MonadSystem IO where
+  call := callSystem
   print s := IO.print s
   eprint s := IO.eprint s
   flushStdout := do (← IO.getStdout).flush

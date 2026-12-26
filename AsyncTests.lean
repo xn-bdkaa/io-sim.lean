@@ -141,6 +141,54 @@ def tour : m (List String) := do
       (do ContextT.awaitCancellation; throw (.userError "second") : ContextT m Unit)
     return ())
 
+  -- Timers
+  let timed (x : m Unit) : m String := do
+    let start ← monoMsNow
+    let r ← try x; pure "ok" catch e => pure (toString e)
+    return s!"{r} after {((← monoMsNow) - start + 25) / 50 * 50}"
+  let t : Sleep m ← Sleep.new 100
+  show_ "sleep" (timed t.wait)
+  show_ "  again" (timed t.wait)
+  show_ "  reset after the end" (do t.reset; timed t.wait)
+  let t : Sleep m ← Sleep.new 100
+  let w ← t.waitTask
+  sleep 50; t.reset
+  show_ "  reset" (timed (waitOk w))
+  let t : Sleep m ← Sleep.new 100
+  let w ← t.waitTask
+  t.stop
+  show_ "  stop" (timed (waitOk w))
+  show_ "  wait after stop" (timed t.wait)
+  let t : Sleep m ← Sleep.new 100
+  t.stop
+  show_ "  stop before the start" (timed t.wait)
+  let t : Sleep m ← Sleep.new 100
+  show_ "  select" (timed (Selectable.one #[.case t.selector pure, .case (.sleep 400) pure]))
+  let i : Interval m ← Interval.new 100
+  show_ "interval" (timed i.tick)
+  show_ "  tick" (timed i.tick)
+  sleep 150
+  show_ "  late tick" (timed i.tick)
+  let w ← i.tickTask
+  sleep 50; i.reset
+  show_ "  reset" (timed (waitOk w))
+  i.stop
+  show_ "  stop" (timed i.tick)
+  let ctx : CancellationContext m ← CancellationContext.new
+  let dog : Watchdog m ← Watchdog.new ctx
+  dog.arm 100; sleep 50
+  show_ "watchdog, in time" dog.disarm
+  dog.arm 100; sleep 50; dog.arm 100; sleep 70
+  show_ "  armed again" (do return (← dog.hasFired, ← dog.disarm))
+  dog.armAfter (← sleepTask 100) 100; sleep 150
+  show_ "  armed after a task" dog.disarm
+  dog.arm 50
+  show_ "  too late" (timed (do wait (← ctx.done)))
+  show_ "  reason" (do return (← dog.disarm, toString (← ctx.getCancellationReason)))
+
+  -- Tasks
+  show_ "spawn" (do wait (← Conc.Task.spawn fun _ => 6 * 7))
+
   -- Sockets
   let s : Server m ← TCP.Socket.Server.mk
   s.bind (host 1); s.listen 4
@@ -171,8 +219,25 @@ def tour : m (List String) := do
   background (do sleep 10; v.send "abc".toUTF8 (← u.getSockName))
   show_ "udp, later" receive
   show_ "look up an address" (do return (← DNS.getAddrInfo "127.0.0.1" "80")[0]?.map toString)
+  show_ "look up a name" (do
+    let i ← DNS.getNameInfo (.v4 ⟨.ofParts 127 0 0 1, 80⟩)
+    return s!"{i.host} {i.service}")
+  show_ "look up an unknown name" (do
+    let i ← DNS.getNameInfo (.v4 ⟨.ofParts 10 99 99 99, 54321⟩)
+    return s!"{i.host} {i.service}")
   show_ "look up nothing" (do discard (DNS.getAddrInfo "no.such.host.invalid" "80"); return ())
   return (← out.get).reverse
+
+/-- The states of tasks, which are other ones in `Async`. -/
+def states : m (List IO.TaskState) := do
+  let a ← asTask (sleep 100 : m Unit)
+  let b ← mapTask (fun _ => pure ()) a
+  let p : Promise m Unit ← Promise.new
+  sleep 50
+  let before := [← getTaskState a, ← getTaskState b, ← getTaskState p.result?]
+  p.resolve ()
+  sleep 100
+  return before ++ [← getTaskState a, ← getTaskState b, ← getTaskState p.result?]
 
 end Programs
 
@@ -187,6 +252,8 @@ def inAsync (x : ∀ σ, Async (IOSim σ) α) : ∀ σ, IOSim σ α := fun σ =>
 -- The schedule does not matter either.
 #guard let expected := (runSim fun _ => tour _).value?
   fuzz (inAsync fun _ => tour _) (·.value? == expected) (runs := 30) |>.isPassed
+
+#guard yields [.running, .waiting, .running, .finished, .finished, .finished] (runSim fun _ => states _)
 
 -- Programs written earlier, without `Async` in mind.
 #guard yields true (runSim (inAsync fun _ => tcpEcho _ false))
@@ -270,6 +337,23 @@ def readersWriter (m : Type → Type) [MonadConc m] : m (Bool × Nat) := do
 
 /-! ## The system -/
 
+#guard yields ("localhost", 5, some "x", 4, "user") <| runSim fun σ => (do
+  sleep 5000
+  let up ← call .getUpTime
+  call (.setEnvVar "A" "x")
+  let cpus ← call .getCPUInfo
+  return (← call .getHostName, up.val.toNat, ← getEnv "A", cpus.size, (← call .getCurrentUser).username) :
+    IOSim σ (String × Nat × Option String × Nat × String))
+-- Paths are relative to the working directory.
+#guard yields ["1", "2", "3"] <| runSim fun σ => (do
+  FS.createDirAll "a/b"
+  FS.writeFile "a/x" "1"
+  call (.setCwd "a/b")
+  FS.writeFile "x" "2"
+  FS.writeFile "/work/a/b/../y" "3"
+  return [← FS.readFile "../x", ← FS.readFile "/work/a/b/x", ← FS.readFile "./.././y"] :
+    IOSim σ (List String))
+
 #guard let config := {
     stdin := ["Ada"], env := [("GREETING", "Hello")]
     programs := [("ls", .ofOutput fun _ => { exitCode := 0, stdout := "ls ran", stderr := "" })] }
@@ -298,6 +382,9 @@ def main : IO Bool := do
   let b ← compare "tour in Async IO" (← (tour (Async IO)).block) sim
   let echo ← (tcpEcho (Async IO) false).block
   IO.println s!"{if echo then "ok  " else "FAIL"} tcpEcho in Async IO"
-  return a && b && echo
+  let states ← states IO
+  let c := states == [.running, .waiting, .running, .finished, .finished, .finished]
+  IO.println s!"{if c then "ok  " else "FAIL"} states of tasks: {states}"
+  return a && b && c && echo
 
 end AsyncTests

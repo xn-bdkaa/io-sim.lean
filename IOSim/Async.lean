@@ -1,3 +1,12 @@
+/-
+Adapted from Std/Async/Basic.lean of Lean 4 (https://github.com/leanprover/lean4),
+Copyright (c) 2024 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSES/Apache-2.0.txt.
+Authors: Henrik Böving, Sofia Rodrigues, Mac Malone
+
+Changed to work over the classes of this library instead of `IO`, and rewritten in part.
+-/
+
 import IOSim.Classes
 
 /-!
@@ -142,6 +151,7 @@ instance : MonadConc (Async m) where
   cancel t := .lift (MonadConc.cancel t)
   checkCanceled := .lift MonadConc.checkCanceled
   hasFinished t := .lift (MonadConc.hasFinished t)
+  getTaskState t := .lift (MonadConc.getTaskState t)
   Promise := MonadConc.Promise m
   newPromise := .lift MonadConc.newPromise
   resolvePromise p a := .lift (MonadConc.resolvePromise p a)
@@ -237,6 +247,7 @@ instance [MonadConc m] : MonadConc (ReaderT ρ m) where
   cancel t := fun _ => MonadConc.cancel t
   checkCanceled := fun _ => MonadConc.checkCanceled
   hasFinished t := fun _ => MonadConc.hasFinished t
+  getTaskState t := fun _ => MonadConc.getTaskState t
   Promise := MonadConc.Promise m
   newPromise := fun _ => MonadConc.newPromise
   resolvePromise p a := fun _ => MonadConc.resolvePromise p a

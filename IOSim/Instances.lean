@@ -98,6 +98,7 @@ instance : MonadNet (IOSim σ) where
   udpRecvSelector s n := selector "recv" (Net.udpReadable s.id) (Net.watchUdp s.id) do
     Conc.waitOk (m := IOSim σ)
       (← startNet (ByteArray × Option SocketAddress) id "recv" (Net.udpRecv s.id n.toNat))
+  getNameInfoTask a := startNet Std.Async.DNS.NameInfo id s!"look up {a}" (Net.getNameInfo a)
   getAddrInfoTask h _ f := startNet (Array IPAddr) id s!"look up {h}" (Net.getAddrInfo h f)
   udpSockName s := tryNet "getSockName" (Net.udpSockName s.id)
   udpPeerName s := tryNet "getPeerName" (Net.udpPeerName s.id)
@@ -208,7 +209,65 @@ structure SignalWaiter (σ : Type) where
   private mk ::
   private id : Nat
 
+private def ownProc (f : Proc → α) : StateM World α := return f (← Procs.proc (← get).process)
+private def modifyOwn (f : Proc → Proc) : StateM World Unit := do Procs.modifyProc (← get).process f
+/-- Process identifiers as programs see them. -/
+private def pidOf (p : Nat) : Std.IO.Process.PId := ⟨1000 + p.toUInt64⟩
+
+private def callSystem : Conc.SystemCall α → IOSim σ α
+  | .getSystemInfo => machine (·.system)
+  | .getCPUInfo => machine (·.cpus)
+  | .getUpTime => worldOp "getUpTime" do return .ofNat ((← get).now / 1000000000)
+  | .getHostName => worldOp "getHostName" do
+    let w ← get
+    return match Net.hostIP? w.net w.host with
+      | some ip => (w.env.dns.find? (·.2.contains ip)).elim (toString ip) (·.1)
+      | none => "localhost"
+  | .getHomeDir => do
+    let some home := (← machine (·.user)).homeDir | throw (Errno.noSuchFile "home")
+    return home
+  | .getTmpDir => pure "/tmp"
+  | .getCurrentUser => machine (·.user)
+  | .getGroup id => machine (·.groups.find? (·.groupId == id))
+  | .getEnvironment => worldOp "getEnvironment" (ownProc (·.env.toArray))
+  | .setEnvVar name value => worldOp s!"set {name}" <| modifyOwn fun p =>
+    { p with env := (name, value) :: p.env.filter (·.1 != name) }
+  | .unsetEnvVar name => worldOp s!"unset {name}" <| modifyOwn fun p =>
+    { p with env := p.env.filter (·.1 != name) }
+  | .getCwd => worldOp "getCwd" (ownProc (·.cwd))
+  | .setCwd path => tryWorld s!"enter {path}" do
+    match ← Disk.enter path with
+    | .ok cwd => modifyOwn ({ · with cwd }); return .ok ()
+    | .error e => return .error e
+  | .getId => worldOp "getId" do return pidOf (← get).process
+  | .getParentId => worldOp "getParentId" (ownProc fun p => p.parent.elim ⟨1⟩ pidOf)
+  | .getProcessTitle => worldOp "getProcessTitle" (ownProc (·.title))
+  | .setProcessTitle title => worldOp "setProcessTitle" (modifyOwn ({ · with title }))
+  | .getPriority pid => tryWorld "getPriority" do
+    return (find? (← get) pid).map fun (_, p) => .ofInt p.priority
+  | .setPriority pid priority => tryWorld "setPriority" do
+    if priority < -20 || priority > 19 then return .error Errno.invalidArgument
+    match find? (← get) pid with
+    | .error e => return .error e
+    | .ok (i, _) => Procs.modifyProc i ({ · with priority := priority.toInt }); return .ok ()
+  | .getExecutablePath => worldOp "getExecutablePath" (ownProc fun p => s!"/bin/{p.title}")
+  | .getResourceUsage => pure default
+  | .freeMemory => machine (·.freeMemory)
+  | .totalMemory => machine (·.totalMemory)
+  | .constrainedMemory => pure 0
+  | .availableMemory => machine (·.freeMemory)
+where
+  machine {β} (f : Machine → β) : IOSim σ β := worldOp "ask about the machine" do
+    return f (← get).env.machine
+  find? (w : World) (pid : Std.IO.Process.PId) : Except IO.Error (Nat × Proc) :=
+    let i := pid.toUInt64.toNat - 1000
+    match w.procs[i]? with
+    | some p => if p.ended || pid.toUInt64 < 1000 then .error noProcess else .ok (i, p)
+    | none => .error noProcess
+  noProcess : IO.Error := .noSuchThing none 3 "no such process"
+
 instance : MonadSystem (IOSim σ) where
+  call := callSystem
   print := printTo false
   eprint := printTo true
   flushStdout := flushStdio false
@@ -243,7 +302,8 @@ structure ChildProcess (σ : Type) where
 instance : MonadProcess (IOSim σ) where
   Process := ChildProcess σ
   spawn args := do
-    let some (p, i, o, e) ← startProgram args.cmd args.args.toList (Procs.spawn args)
+    let cwd ← args.cwd.mapM fun p => tryDisk s!"enter {p}" (Disk.enter p)
+    let some (p, i, o, e) ← startProgram args.cmd args.args.toList (Procs.spawn args cwd)
       | throw (Errno.noSuchFile args.cmd)
     let handle (h : Option Nat) : IOSim σ (Option (FileHandle σ)) := h.mapM fun h => do
       return ⟨h, ← worldOp "pipe" do return (← Disk.handle h).pipe⟩
@@ -264,7 +324,7 @@ instance : MonadProcess (IOSim σ) where
     let some (.task (some r) _) := (← get).heap[p.cell]? | return none
     return (r.get (Except IO.Error UInt32)).bind (·.toOption)
   kill c force := stopProcesses s!"kill process {c.id}" <|
-    if force then Procs.kill c.id else Procs.signal c.id .sigterm
+    Procs.killChild c.id force
   pid c := 1000 + c.id.toUInt32
 
 /-! ## Hosts -/

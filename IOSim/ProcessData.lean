@@ -29,6 +29,13 @@ structure Proc where
   /-- For the exit code. -/
   cell : Nat := 0
   env : List (String × String) := []
+  /-- The working directory, an absolute path. -/
+  cwd : String := "/work"
+  parent : Option Nat := none
+  /-- The process whose signals from `kill` this one gets as well, because it started the group. -/
+  group : Option Nat := none
+  title : String := "main"
+  priority : Int := 0
   stdin : Stream := .console
   stdout : Stream := .console
   stderr : Stream := .console

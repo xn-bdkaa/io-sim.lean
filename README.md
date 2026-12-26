@@ -167,7 +167,9 @@ runs, at some milliseconds each. The seed it prints then reproduces the failure 
 ## The rest of the system
 
 `[MonadSystem m]` has the standard input and error, environment variables, the wall clock, random bytes,
-signals and `Process.exit`. In a simulation, `Config` says what is typed in and which variables exist.
+signals and `Process.exit`, and with `call` what else `Std.Async.System` and `Std.IO.Process` offer: working
+directory, user, processors, memory and so on. In a simulation, `Config` says what is typed in, which
+variables exist, and what the `Machine` is like. Processes start in the directory `/work`.
 
 `[MonadProcess m]` has child processes with pipes: `Process.spawn`, `output` and `run`. A simulated child is
 itself a program over these classes, which in `IO` would be the `main` of an executable:
@@ -213,8 +215,10 @@ input, use `child.closeStdin`, which returns the child without it; there is no `
 | `Std.Semaphore`, `Barrier`, `Notify`, `Broadcast α` | `Semaphore m`, `Barrier m`, `Notify m`, `Broadcast m α` |
 | `Std.CancellationToken`, `CancellationContext` | `CancellationToken m`, `CancellationContext m` |
 | `Std.Async.Async α`, `ContextAsync α` | `Async m α`, `ContextT (Async m) α` |
-| `Std.Async.Selector α`, `Selectable.one`, `Interval` | `Selector m α`, the same, `Interval m` |
-| `Std.Async.TCP`, `UDP`, `DNS.getAddrInfo`, `Signal.Waiter` | `TCP.Socket`, `UDP.Socket`, the same, `Signal.Waiter m` |
+| `Std.Async.Selector α`, `Selectable.one` | `Selector m α`, the same |
+| `Std.Async.Sleep`, `Interval`, `Watchdog` | `Sleep m`, `Interval m`, `Watchdog m`; create them with `new` |
+| `Std.Async.TCP`, `UDP`, `DNS`, `Signal.Waiter` | `TCP.Socket`, `UDP.Socket`, `DNS`, `Signal.Waiter m` |
+| `Std.Async.System.getHostName`, `Std.IO.Process.setCwd`, ... | `call .getHostName`, `call (.setCwd path)`, ... |
 | `IO.FS.*`, `IO.getEnv`, `IO.print`, `(← IO.getStdin).getLine` | `FS.*`, `getEnv`, `print`, `readLine` |
 | `IO.Process.spawn`, `output`, `run`, `exit` | `Process.spawn`, the same |
 | `IO.sleep`, `monoMsNow`, `monoNanosNow`, `rand`, `println` | the same without `IO.` |
@@ -223,15 +227,16 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 
 ## Limits
 
-- Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`; the `Sleep` timer
-  that can be reset, `Watchdog`, and errors other than `IO.Error` in `Async`; `getNameInfo`, and
-  information about users, processors and memory.
+- Pure tasks (`Task.spawn`, `Task.get`, `Task.map`) run outside any monad, so no simulation can see them. Use
+  `Conc.Task.spawn`, which returns the task in `m`, and `wait`; a `Conc.Task` can be mapped with `<$>`.
+- Not covered: `(sync := true)`, and errors other than `IO.Error` in `Async`.
 - In `IO`, the primitives and `CloseableChannel` are those of Lean. `Async`, selectors, and the other
   structures of `Std.Sync` are ports of the algorithms in `Std`.
 - Dropping the last reference to a task or promise has no effect in a simulation. In reality it
   cancels the task, or makes the promise's `result?` be `none`.
 - Condition variables never wake spuriously, and `notifyOne` wakes the thread that waited longest.
-- Child processes ignore `cwd` and `setsid`. A process that writes to a pipe whose reader has merely been
+- A simulated machine always has the same free memory, and processes use no resources.
+- A process that writes to a pipe whose reader has merely been
   dropped blocks once it is full; in reality it gets an error.
 - Computation takes no simulated time, and one that diverges between two effects hangs the simulation.
 - Network: links are symmetric and have unlimited bandwidth, there is no multicast or keep-alive,
@@ -246,7 +251,7 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 
 - The interface: `Classes`, `Select`, `ChannelClasses`, `NetClasses`, `FSClasses`, `SystemClasses`,
   `ProcessClasses`.
-- On top of it: `Async`, `Lifted` (the other classes for `Async`), `Sync` (`Std.Sync`).
+- On top of it: `Async`, `Lifted` (the other classes for `Async`), `Sync` (`Std.Sync`), `Timer`.
 - `RealIO` and `StdBridge`: the `IO` instances.
 - The simulator: `Core` and `Instances` (the monad), `Network`, `Disk` and `Process` (the models), `Run` (the
   scheduler), `Explore`.
@@ -256,7 +261,6 @@ Tested with Lean 4.37.0-rc2 and a 4.38 development version, on Linux.
 
 ## License
 
-[MIT](LICENSE). `IOSim/Async.lean`, `Select.lean` and `Sync.lean`, and the locks and combinators in
-`Classes.lean`, are adapted from `Std.Async` and `Std.Sync` of [Lean](https://github.com/leanprover/lean4),
-Copyright Lean FRO, LLC and Microsoft Corporation, which is under the
-[Apache License 2.0](https://github.com/leanprover/lean4/blob/master/LICENSE).
+[MIT](LICENSE), except for the files that say otherwise at the top. Those are adapted from Lean's
+`Init` and `Std`, Copyright Lean FRO, LLC and Microsoft Corporation, and under the
+[Apache License 2.0](LICENSES/Apache-2.0.txt).

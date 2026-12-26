@@ -63,6 +63,8 @@ inductive Prog where
   /-- Print to the standard output or error. `k` is told whether what has been printed so far should be
   written to a pipe now. -/
   | print (error : Bool) (s : String) (k : Bool → Prog)
+  /-- The state of the task with this cell. -/
+  | taskState (cell : Nat) (k : IO.TaskState → Prog)
   /-- End the process. -/
   | exit (code : UInt8)
   /-- An action on the simulated network, disk, or system. -/
@@ -399,6 +401,9 @@ instance : MonadConc (IOSim σ) where
     | some (.task _ canceled) => .done h canceled (read := [self.cell])
     | _ => invalid
   hasFinished t := atomic (readOnly := true) "hasFinished" t.id? fun _ h => .done h (t.peek h).isSome
+  getTaskState t := match t.id? with
+    | none => pure .finished
+    | some c => ⟨.taskState c⟩
   Promise := Promise σ
   newPromise := newPromise
   resolvePromise p a := atomic "resolve promise" p.id fun _ h => match h[p.id]? with

@@ -1,5 +1,7 @@
 name = "iosim"
 version = "0.1.0"
+license = "MIT"
+licenseFiles = ["LICENSE"]
 defaultTargets = ["IOSim", "Tests"]
 testDriver = "tests"
 

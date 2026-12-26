@@ -253,3 +253,10 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.
 Tested with Lean 4.37.0-rc2 and a 4.38 development version, on Linux.
+
+## License
+
+[MIT](LICENSE). `IOSim/Async.lean`, `Select.lean` and `Sync.lean`, and the locks and combinators in
+`Classes.lean`, are adapted from `Std.Async` and `Std.Sync` of [Lean](https://github.com/leanprover/lean4),
+Copyright Lean FRO, LLC and Microsoft Corporation, which is under the
+[Apache License 2.0](https://github.com/leanprover/lean4/blob/master/LICENSE).

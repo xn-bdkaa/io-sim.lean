@@ -1,5 +1,4 @@
 import IOSim.Core
-import IOSim.Disk
 
 /-!
 # The scheduler
@@ -24,7 +23,7 @@ position `i`, for each `(n, i)`. -/
 abbrev Schedule := List (Nat × Nat)
 
 structure Config where
-  /-- Size of the worker pool, `LEAN_NUM_THREADS` in reality; `none` is unlimited. -/
+  /-- Size of the worker pool of each process, `LEAN_NUM_THREADS` in reality; `none` is unlimited. -/
   workers : Option Nat := none
   /-- Seed for `rand` and for the network. -/
   seed : Nat := 0
@@ -35,21 +34,21 @@ structure Config where
   stdin : List String := []
   /-- The environment variables. -/
   env : List (String × String) := []
-  /-- What happens when a program is run, which takes no time. -/
-  runProcess : IO.Process.SpawnArgs → Except IO.Error IO.Process.Output :=
-    fun args => .error (Errno.noSuchFile args.cmd)
+  /-- The programs that can be run as child processes, by the name of the command. -/
+  programs : List (String × Program) := []
   /-- The wall clock at the start, in milliseconds since 1970. -/
   startTime : Nat := 1767225600000
   /-- A Lean process does not exit before all its tasks have finished. If `true`, simulate this:
-  keep running after the main thread has returned. -/
+  keep running after the main thread has returned. This is about the main process; others always wait
+  for their tasks. -/
   awaitTasks : Bool := false
   maxSteps : Nat := 1000000
 
 inductive EventKind where
   | op (op : Op)
   | blocked (op : Op)
-  | println (s : String)
-  | eprintln (s : String)
+  /-- Something was printed to the console. -/
+  | print (error : Bool) (text : String)
   | spawn (thread : Nat)
   | sleep (ms : Nat)
   | wake
@@ -74,8 +73,10 @@ instance : ToString EventKind where
   toString
     | .op o => toString o
     | .blocked o => s!"blocked: {o}"
-    | .println s => s!"println {s.quote}"
-    | .eprintln s => s!"eprintln {s.quote}"
+    | .print error text =>
+      let e := if error then "e" else ""
+      if text.endsWith "\n" then s!"{e}println {(text.dropEnd 1).toString.quote}"
+      else s!"{e}print {text.quote}"
     | .spawn t => s!"start {threadName t}"
     | .sleep ms => s!"sleep {ms}ms"
     | .wake => "wake"
@@ -127,17 +128,19 @@ def SimResult.value? (r : SimResult α) : Option α :=
   | .ok a => some a
   | _ => none
 
-/-- The lines printed. -/
-def SimResult.stdout (r : SimResult α) : List String :=
-  r.trace.filterMap fun e => match e.kind with
-    | .println s => some s
+private def SimResult.lines (r : SimResult α) (error : Bool) : List String :=
+  let text := String.join <| r.trace.filterMap fun e => match e.kind with
+    | .print e text => if e == error then some text else none
     | _ => none
+  match (text.splitOn "\n").reverse with
+  | "" :: lines => lines.reverse
+  | lines => lines.reverse
 
-/-- The lines printed to the standard error. -/
-def SimResult.stderr (r : SimResult α) : List String :=
-  r.trace.filterMap fun e => match e.kind with
-    | .eprintln s => some s
-    | _ => none
+/-- The lines printed to the console, by all processes. -/
+def SimResult.stdout (r : SimResult α) : List String := r.lines false
+
+/-- The lines printed to the console as standard error. -/
+def SimResult.stderr (r : SimResult α) : List String := r.lines true
 
 def SimResult.pretty [ToString α] (r : SimResult α) : String :=
   "\n".intercalate (r.trace.map toString ++ [s!"{showTime r.time} => {r.outcome}"])
@@ -160,7 +163,7 @@ structure Thread where
   /-- Where the result goes. -/
   cell : Nat
   prio : Task.Priority
-  host : Nat := 0
+  process : Nat := 0
   handlers : List (IO.Error → Prog) := []
   status : Status := .runnable
 
@@ -179,6 +182,8 @@ structure State where
   gen : StdGen
   net : Net
   disks : Array Disk := #[{}]
+  procs : Array Proc
+  pipes : Array Pipe := #[]
   env : Environment
   /-- Threads that are blocked, or wait for a task, longest first. -/
   waiting : Array Nat := #[]
@@ -200,8 +205,8 @@ def init (x : ∀ σ, IOSim σ α) (config : Config) : State :=
   let (gen, netGen) := RandomGen.split (mkStdGen config.seed)
   { config, gen, net := { config := config.network, gen := netGen }
     env := {
-      startTime := config.startTime, variables := config.env, stdin := config.stdin
-      runProcess := config.runProcess, dns := config.dns }
+      startTime := config.startTime, stdin := config.stdin, dns := config.dns }
+    procs := #[{ env := config.env }]
     threads := #[{ code := mainProg x, cell := 0, prio := .dedicated }] }
 
 def log (s : State) (thread : Nat) (kind : EventKind) : State :=
@@ -276,33 +281,35 @@ def notify (s : State) (written : List Nat) : State :=
         | _, _ => s
       | _ => s
 
-/-- A free worker takes the oldest thread among those of the highest priority. Every host has its
-own workers. -/
+/-- A free worker takes the oldest thread among those of the highest priority. Every process
+has its own workers. -/
 def assignWorker? (s : State) : Option State := do
   let workers ← s.config.workers
   guard !s.pool.isEmpty
-  let busy host := s.threads.foldl (init := 0) fun n th =>
+  let busy process := s.threads.foldl (init := 0) fun n th =>
     let holdsWorker := th.prio ≤ Task.Priority.max && match th.status with
       | .runnable | .sleeping | .blocked _ false => true
       | _ => false
-    if holdsWorker && th.host == host then n + 1 else n
-  let ready := s.pool.filter fun t => s.threads[t]?.any fun th => busy th.host < workers
+    if holdsWorker && th.process == process then n + 1 else n
+  let ready := s.pool.filter fun t => s.threads[t]?.any fun th => busy th.process < workers
   let first ← ready.head?
   let prio (t : Nat) : Nat := (s.threads[t]?.map (·.prio)).getD 0
   let t := ready.foldl (fun best t => if prio t > prio best then t else best) first
   return { s with pool := s.pool.erase t }.wake t
 
 /-- Perform an action on the network or a disk, and wake the threads that waited for it. -/
-def onWorld (s : State) (host : Nat) (act : StateM World α) : α × State :=
-  let (a, w) := act { now := s.time, host, net := s.net, disks := s.disks, env := s.env, heap := s.heap }
+def onWorld (s : State) (process : Nat) (act : StateM World α) : α × State :=
+  let host := (s.procs[process]?.map (·.host)).getD 0
+  let (a, w) := act { now := s.time, host, process, procs := s.procs, pipes := s.pipes, net := s.net, disks := s.disks, env := s.env, heap := s.heap }
   let events := w.log.map fun msg => { time := s.time, thread := none, kind := .network msg : Event }
-  (a, { s with net := w.net, disks := w.disks, env := w.env, heap := w.heap, trace := events ++ s.trace }.notify w.written)
+  (a, { s with net := w.net, disks := w.disks, procs := w.procs, pipes := w.pipes, env := w.env, heap := w.heap, trace := events ++ s.trace }.notify w.written)
 
-/-- End all threads of a host. -/
-def killThreads (s : State) (host : Nat) : State :=
-  let alive t := s.threads[t]?.any (·.host != host)
+/-- End all threads of these processes. -/
+def killThreads (s : State) (processes : List Nat) : State :=
+  if processes.isEmpty then s else
+  let alive t := s.threads[t]?.any (!processes.contains ·.process)
   { s with
-    threads := s.threads.map fun th => if th.host != host then th else
+    threads := s.threads.map fun th => if !processes.contains th.process then th else
       { th with status := .finished, handlers := [], code := default }
     current := s.current.filter alive
     runq := s.runq.filter alive
@@ -317,9 +324,27 @@ def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
     | .task _ canceled => .task (some r) canceled
     | c => c }
   let s := s.notify [th.cell]
-  match s.mainResult with
-  | some r => if !s.config.awaitTasks || s.unfinished.isEmpty then .halt (.ok r) s else .more s
-  | none => .more s
+  let isOver (s : State) := !s.threads.any fun x => x.process == th.process && x.status != .finished
+  if th.process == 0 then match s.mainResult with
+    | some r => if !s.config.awaitTasks || isOver s then .halt (.ok r) s else .more s
+    | none => .more s
+  else
+    let s := if s.procs[th.process]?.any (·.main == t) then
+      { s with procs := s.procs.modify th.process ({ · with mainDone := true }) } else s
+    match s.procs[th.process]? with
+    | some p =>
+      if p.mainDone && isOver s then
+        .more (s.onWorld th.process (Procs.finish th.process p.code (flush := true))).2
+      else .more s
+    | none => .more s
+
+/-- Start the main thread of a process, unless something has ended it already. -/
+def startMain (s : State) (process : Nat) (main : Prog) : State :=
+  let (t, cell) := (s.threads.size, s.heap.size)
+  let new : Thread := { code := main, cell, prio := .dedicated, process, status := .queued }
+  { s with
+    heap := s.heap.push (.task none false), threads := s.threads.push new
+    procs := s.procs.modify process ({ · with main := t }) }.start t
 
 /-- Perform one effect of the current thread. -/
 def exec (s : State) (t : Nat) (th : Thread) : Step :=
@@ -343,7 +368,7 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .spawn prio child k =>
     let (c, cell) := (s.threads.size, s.heap.size)
     let s := (s.goto t (k cell)).log t (.spawn c)
-    let new : Thread := { code := child, cell, prio, host := th.host, status := .queued }
+    let new : Thread := { code := child, cell, prio, process := th.process, status := .queued }
     let s := { s with
       heap := s.heap.push (.task none false), threads := s.threads.push new
       -- The parent stays in front, but at this point the child may run first.
@@ -366,31 +391,44 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
     let (n, gen) := randNat s.gen lo hi
     .more ({ s with gen }.goto t (k n))
   | .world name act =>
-    let (next, s) := (s.log t (.op { name })).onWorld th.host act
+    let (next, s) := (s.log t (.op { name })).onWorld th.process act
     .more { s.goto t next with current := none, runq := s.runq ++ [t] }
-  | .startHost host act child k =>
-    if s.threads.any fun th => th.host == host && th.status != .finished then
-      .more (s.goto t (.throw (.userError "a process is already running on this host")))
-    else
-      let (c, cell) := (s.threads.size, s.heap.size)
-      let s := ((s.goto t k).log t (.spawn c)).onWorld th.host (fun w => ((), act w)) |>.2
-      let new : Thread := { code := child, cell, prio := .dedicated, host, status := .queued }
-      let s := { s with
-        heap := s.heap.push (.task none false), threads := s.threads.push new
-        current := none, runq := t :: s.runq }
-      .more (s.start c)
-  | .stopHost host name act k =>
-    let s := ((s.goto t k).log t (.op { name })).onWorld th.host (fun w => ((), act w)) |>.2
-    -- The thread may itself be on this host, and end here.
-    let s := s.killThreads host
+  | .startProcess act main k =>
+    let (r, s) := s.onWorld th.process act
+    let s := s.goto t (k r)
+    match r with
+    | .error _ => .more s
+    | .ok p =>
+      let s := s.log t (.spawn s.threads.size)
+      .more ({ s with current := none, runq := t :: s.runq }.startMain p main)
+  | .startProgram name args act k => match s.config.programs.lookup name with
+    | none => .more (s.goto t (k none))
+    | some program =>
+      let (r, s) := s.onWorld th.process act
+      let s := (s.goto t (k (some r))).log t (.op { name := s!"run {name} {args}" })
+      let s := s.log t (.spawn s.threads.size)
+      .more ({ s with current := none, runq := t :: s.runq }.startMain r.1 (Program.prog program args))
+  | .stopProcesses name act k =>
+    let (ended, s) := ((s.goto t k).log t (.op { name })).onWorld th.process act
+    -- The thread may itself be in one of them, and end here.
+    let s := s.killThreads ended
     .more { s with runq := s.runq ++ s.current.toList, current := none }
-  | .print error msg k =>
-    .more ((s.goto t (k ())).log t (if error then .eprintln msg else .println msg))
+  | .print error text k =>
+    let p := s.procs[th.process]?.getD {}
+    match if error then p.stderr else p.stdout with
+    | .console => .more ((s.goto t (k false)).log t (.print error text))
+    | .null => .more (s.goto t (k false))
+    | .pipe _ =>
+      let data := text.toUTF8
+      let procs := s.procs.modify th.process fun p =>
+        if error then { p with errBuffer := p.errBuffer ++ data }
+        else { p with outBuffer := p.outBuffer ++ data }
+      .more ({ s with procs }.goto t (k (error || p.outBuffer.size + data.size ≥ 4096)))
   | .exit code =>
     let s := s.log t (.op { name := s!"exit with code {code}" })
-    if th.host == 0 then .halt (.exited code) s else
-    let s := (s.onWorld th.host (do Net.endProcess th.host; Disk.endProcess)).2
-    .more (s.killThreads th.host)
+    if th.process == 0 then .halt (.exited code) s else
+    let s := (s.onWorld th.process (Procs.finish th.process code.toUInt32 (flush := true))).2
+    .more (s.killThreads [th.process])
 
 /-- Run the thread at queue position `i`. -/
 def pick (s : State) (i : Nat) : State :=

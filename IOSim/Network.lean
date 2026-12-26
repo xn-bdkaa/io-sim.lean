@@ -2,6 +2,7 @@ import Std.Net.Addr
 import Std.Async.Signal
 import IOSim.Heap
 import IOSim.DiskData
+import IOSim.ProcessData
 
 /-!
 # A model of TCP and UDP
@@ -101,6 +102,7 @@ inductive Phase where
 such, hold the cell of an operation in progress. -/
 structure Tcp where
   host : Nat := 0
+  process : Nat := 0
   closed : Bool := false
   bound : Option SocketAddress := none
   -- Listener
@@ -152,6 +154,7 @@ structure Tcp where
 
 structure Udp where
   host : Nat := 0
+  process : Nat := 0
   closed : Bool := false
   bound : Option SocketAddress := none
   remote : Option SocketAddress := none
@@ -176,6 +179,7 @@ inductive NetEvent where
   | resolved (cell : Nat) (answer : Except IO.Error (Array IPAddr))
 
 structure SignalWaiter where
+  process : Nat
   signal : Std.Async.Signal
   repeating : Bool
   /-- The cell of the last `wait`; before the first one, the default action applies. -/
@@ -190,6 +194,8 @@ structure HostState where
   /-- How many milliseconds the wall clock is ahead. -/
   clockOffset : Int := 0
   signals : Array SignalWaiter := #[]
+  /-- The process started last by `Host.start`. -/
+  process : Option Nat := none
 
 structure Net where
   config : Network
@@ -208,9 +214,7 @@ structure Net where
 structure Environment where
   /-- The wall clock at the start, in milliseconds since 1970. -/
   startTime : Nat
-  variables : List (String × String)
   stdin : List String
-  runProcess : IO.Process.SpawnArgs → Except IO.Error IO.Process.Output
   dns : List (String × Array IPAddr)
 
 /-- What an action on the network, a disk, or the rest of the system works on. -/
@@ -218,6 +222,9 @@ structure World where
   now : Nat
   /-- The host of the thread that performs the action. -/
   host : Nat
+  process : Nat
+  procs : Array Proc
+  pipes : Array Pipe
   net : Net
   /-- One for each host. -/
   disks : Array Disk
@@ -458,7 +465,7 @@ def deliver (s : Nat) (seg : Segment) : M Unit := do
     | some l =>
       let new := (← get).net.tcp.size
       let conn : Tcp :=
-        { host := (← getTcp l).host, bound := dst, remote := src, phase := .connected, peer := s, listener := l }
+        { host := (← getTcp l).host, process := (← getTcp l).process, bound := dst, remote := src, phase := .connected, peer := s, listener := l }
       modifyNet fun n => { n with tcp := n.tcp.push conn }
       modifyTcp s ({ · with peer := new })
       transmit new .synAck
@@ -534,8 +541,8 @@ Those that take time return the cell their result will be in. -/
 
 def newTcp : M Nat := do
   let s := (← get).net.tcp.size
-  let host := (← get).host
-  modifyNet fun n => { n with tcp := n.tcp.push { host } }
+  let { host, process, .. } ← get
+  modifyNet fun n => { n with tcp := n.tcp.push { host, process } }
   return s
 
 def tcpBind (s : Nat) (addr : SocketAddress) : M (Except IO.Error Unit) := do
@@ -688,8 +695,8 @@ def tcpPeerName (s : Nat) : M (Except IO.Error SocketAddress) := do
 
 def newUdp : M Nat := do
   let s := (← get).net.udp.size
-  let host := (← get).host
-  modifyNet fun n => { n with udp := n.udp.push { host } }
+  let { host, process, .. } ← get
+  modifyNet fun n => { n with udp := n.udp.push { host, process } }
   return s
 
 def udpBind (s : Nat) (addr : SocketAddress) : M (Except IO.Error Unit) := do
@@ -817,7 +824,7 @@ def wallClock : M Int := do
 
 def newSignalWaiter (signal : Std.Async.Signal) (repeating : Bool) : M Nat := do
   let w ← get
-  modifyHost w.host fun h => { h with signals := h.signals.push { signal, repeating } }
+  modifyHost w.host fun h => { h with signals := h.signals.push { process := w.process, signal, repeating } }
   return (w.net.hosts[w.host]?.map (·.signals.size)).getD 0
 
 def modifySignal (s : Nat) (f : SignalWaiter → SignalWaiter) : M Unit := do
@@ -851,10 +858,11 @@ def signalNumber : Std.Async.Signal → Int
   | .sigxfsz => 25 | .sigvtalrm => 26 | .sigprof => 27 | .sigwinch => 28 | .sigio => 29
   | .sigsys => 31
 
-/-- Send a signal to the process on a host. False if it dies of it. -/
-def sendSignal (host : Nat) (signal : Std.Async.Signal) : M Bool := do
-  let signals := ((← get).net.hosts[host]?.map (·.signals)).getD #[]
-  let listening := signals.filter fun s => s.signal == signal && s.cell.isSome && !s.stopped
+/-- Send a signal to a process. False if it dies of it. -/
+def sendSignal (process : Nat) (signal : Std.Async.Signal) : M Bool := do
+  let signals := (← get).net.hosts.flatMap (·.signals)
+  let listening := signals.filter fun s =>
+    s.process == process && s.signal == signal && s.cell.isSome && !s.stopped
   for s in listening do
     if let some c := s.cell then resolve c (.ok (signalNumber signal))
   let ignored := signal matches .sigchld | .sigcont | .sigurg | .sigwinch | .sigtstp | .sigttin | .sigttou
@@ -862,13 +870,12 @@ def sendSignal (host : Nat) (signal : Std.Async.Signal) : M Bool := do
 
 /-! ## Hosts -/
 
-/-- The process on a host ends, and the operating system closes its sockets. -/
-def endProcess (host : Nat) : M Unit := do
+/-- Close the sockets of a process. -/
+def endProcess (process : Nat) : M Unit := do
   let net := (← get).net
-  for (t, s) in net.tcp.zipIdx do if t.host == host then closeTcp s
+  for (t, s) in net.tcp.zipIdx do if t.process == process then closeTcp s
   modifyNet fun n => { n with
-    udp := n.udp.map fun u => if u.host == host then { u with closed := true } else u }
-  modifyHost host ({ · with signals := #[] })
+    udp := n.udp.map fun u => if u.process == process then { u with closed := true } else u }
 
 /-- A host vanishes from the network without a word. -/
 def powerOff (host : Nat) : M Unit := modifyNet fun n => { n with

@@ -74,6 +74,11 @@ structure Handle where
   offset : Nat := 0
   /-- Written, but not yet passed to the operating system. -/
   buffer : ByteArray := .empty
+  /-- The process that has opened it. -/
+  process : Nat := 0
+  /-- One end of a pipe, instead of a file. -/
+  pipe : Option Nat := none
+  closed : Bool := false
   deriving Inhabited
 
 structure Disk where
@@ -81,7 +86,7 @@ structure Disk where
   names : Names := []
   durableNames : Names := []
   pendingNames : List NameOp := []
-  /-- Handles are numbered per host. They become unusable with the process, which is gone. -/
+  /-- Handles are numbered per host. -/
   handles : Array Handle := #[]
   /-- Whether writing fails for lack of space. -/
   full : Bool := false

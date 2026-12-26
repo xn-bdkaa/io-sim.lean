@@ -3,7 +3,7 @@ import IOSim.Sync
 import IOSim.NetClasses
 import IOSim.FSClasses
 import IOSim.SystemClasses
-import IOSim.Disk
+import IOSim.ProcessClasses
 
 open Conc in
 instance : MonadChannel (IOSim σ) where
@@ -115,6 +115,25 @@ end Network
 structure FileHandle (σ : Type) where
   private mk ::
   private id : Nat
+  /-- The pipe that it is an end of, instead of a file. -/
+  private pipe : Option Nat := none
+
+/-- What pipes cannot do. -/
+private def onFile (h : FileHandle σ) (x : IOSim σ α) : IOSim σ α :=
+  if h.pipe.isSome then throw (.unsupportedOperation 29 "invalid seek") else x
+
+private def flushHandle (h : FileHandle σ) : IOSim σ Unit := match h.pipe with
+  | none => tryWorld "flush" (Disk.flush h.id)
+  | some i => do writePipe i (← worldOp "flush" (Procs.takeBuffer h.id))
+
+private def bytesToString (b : ByteArray) : IOSim σ String := match String.fromUTF8? b with
+  | some s => pure s
+  | none => throw (.invalidArgument none 84 "invalid or incomplete multibyte or wide character")
+
+private def readPipeLine (i : Nat) : IOSim σ String := do
+  bytesToString (← readPipe i fun _ data => match data.toList.findIdx? (· == 10) with
+    | some n => (n + 1, true)
+    | none => (data.size, false))
 
 private def lockHandle (h : FileHandle σ) (exclusive : Bool) : Nat → IOSim σ Unit
   | 0 => throw (.userError "internal error: lock")
@@ -128,13 +147,23 @@ private def lockHandle (h : FileHandle σ) (exclusive : Bool) : Nat → IOSim σ
 
 instance : MonadFS (IOSim σ) where
   Handle := FileHandle σ
-  openHandle p mode := return ⟨← tryWorld s!"open {p}" (Disk.openHandle p mode)⟩
-  handleWrite h d := tryWorld s!"write {d.size} bytes to buffer" (Disk.write h.id d)
-  handleFlush h := tryWorld "flush" (Disk.flush h.id)
-  handleRead h n := tryWorld "read" (Disk.read h.id n.toNat)
-  handleGetLine h := tryWorld "getLine" (Disk.getLine h.id)
-  handleRewind h := tryWorld "rewind" (Disk.rewind h.id)
-  handleTruncate h := tryWorld "truncate" (Disk.truncate h.id)
+  openHandle p mode := return ⟨← tryWorld s!"open {p}" (Disk.openHandle p mode), none⟩
+  handleWrite h d := do
+    let name := s!"write {d.size} bytes to buffer"
+    if h.pipe.isNone then tryWorld name (Disk.write h.id d)
+    else if ← tryWorld name (Procs.bufferPipe h.id d) then flushHandle h
+  handleFlush := flushHandle
+  handleRead h n := match h.pipe with
+    | none => tryWorld "read" (Disk.read h.id n.toNat)
+    -- Like the C library, wait for all of it.
+    | some i => if n == 0 then return .empty else readPipe i fun read data =>
+      let taken := min (n.toNat - read.size) data.size
+      (taken, read.size + taken == n.toNat)
+  handleGetLine h := match h.pipe with
+    | none => tryWorld "getLine" (Disk.getLine h.id)
+    | some i => readPipeLine i
+  handleRewind h := onFile h (tryWorld "rewind" (Disk.rewind h.id))
+  handleTruncate h := onFile h (tryWorld "truncate" (Disk.truncate h.id))
   handleLock h exclusive := lockHandle h exclusive 1000000
   handleTryLock h exclusive := worldOp "try to lock file" (Disk.tryLock h.id exclusive)
   handleUnlock h := worldOp "unlock file" (Disk.unlock h.id)
@@ -156,7 +185,7 @@ instance : MonadFS (IOSim σ) where
     let (h, p) ← tryWorld "create temporary file" do
       let p ← Disk.createTemp false
       return (← Disk.openHandle p .write).map (·, p)
-    return (⟨h⟩, p)
+    return (⟨h, none⟩, p)
   createTempDir := worldOp "create temporary directory" (Disk.createTemp true)
   syncPath p := do
     let ms ← worldOp s!"start sync {p}" (Net.random 1 10)
@@ -171,30 +200,68 @@ structure SignalWaiter (σ : Type) where
   private id : Nat
 
 instance : MonadSystem (IOSim σ) where
-  eprintln := printError
-  readLine := worldOp "readLine" do
-    let w ← get
-    match w.env.stdin with
-    | [] => return ""
-    | line :: stdin => set { w with env := { w.env with stdin } }; return line ++ "\n"
-  getEnv name := worldOp s!"getEnv {name}" do return (← get).env.variables.lookup name
+  print := printTo false
+  eprint := printTo true
+  flushStdout := flushStdio false
+  readLine := do
+    match ← worldOp "readLine" Procs.readLine with
+    | .inl line => return line
+    | .inr i => readPipeLine i
+  getEnv name := worldOp s!"getEnv {name}" do
+    return (← Procs.proc (← get).process).env.lookup name
   getTimestamp := worldOp "getTimestamp" do
     return .ofMillisecondsSinceUnixEpoch (.ofInt (← Net.wallClock))
   getRandomBytes n := worldOp s!"{n} random bytes" do
     let mut b := ByteArray.empty
     for _ in [0:n.toNat] do b := b.push (← Net.random 0 255).toUInt8
     return b
-  exit := exit
-  processOutput args := tryWorld s!"run {args.cmd}" do return (← get).env.runProcess args
+  exit code := do
+    try flushStdio false catch _ => pure ()
+    exit code
   SignalWaiter := SignalWaiter σ
   newSignalWaiter s r := return ⟨← worldOp s!"new waiter for {repr s}" (Net.newSignalWaiter s r)⟩
   waitSignal w := startNet Int id "wait for signal" (Net.waitSignal w.id)
   stopSignal w := worldOp "stop waiting for signal" (Net.stopSignal w.id)
 
+/-! ## Child processes -/
+
+structure ChildProcess (σ : Type) where
+  private mk ::
+  private id : Nat
+  /-- The parent's end of the pipe for the standard input. -/
+  private stdin : Option (FileHandle σ) := none
+
+instance : MonadProcess (IOSim σ) where
+  Process := ChildProcess σ
+  spawn args := do
+    let some (p, i, o, e) ← startProgram args.cmd args.args.toList (Procs.spawn args)
+      | throw (Errno.noSuchFile args.cmd)
+    let handle (h : Option Nat) : IOSim σ (Option (FileHandle σ)) := h.mapM fun h => do
+      return ⟨h, ← worldOp "pipe" do return (← Disk.handle h).pipe⟩
+    let stdin ← handle i
+    return (⟨p, stdin⟩, stdin, ← handle o, ← handle e)
+  closeStdin c := do
+    if let some h := c.stdin then
+      try flushHandle h catch _ => pure ()
+      worldOp "close" (Procs.closeHandle h.id)
+    return { c with stdin := none }
+  wait c := do
+    awaitCell (← worldOp s!"wait for process {c.id}" do return (← Procs.proc c.id).cell)
+    let t : Task σ (Except IO.Error UInt32) :=
+      netTask (← worldOp "exit code" do return (← Procs.proc c.id).cell) id
+    Conc.waitOk (m := IOSim σ) t
+  tryWait c := worldOp s!"look at process {c.id}" do
+    let p ← Procs.proc c.id
+    let some (.task (some r) _) := (← get).heap[p.cell]? | return none
+    return (r.get (Except IO.Error UInt32)).bind (·.toOption)
+  kill c force := stopProcesses s!"kill process {c.id}" <|
+    if force then Procs.kill c.id else Procs.signal c.id .sigterm
+  pid c := 1000 + c.id.toUInt32
+
 /-! ## Hosts -/
 
-/-- A simulated machine with an address and a disk. It runs one process at a time, which has its
-own pool of `Config.workers` workers. For tests; `IO` has no counterpart. -/
+/-- A simulated machine with an address and a disk. It runs one main process at a time, and the
+children of it. Every process has its own pool of `Config.workers` workers. For tests; `IO` has no counterpart. -/
 structure Host (σ : Type) where
   private mk ::
   private id : Nat
@@ -212,24 +279,34 @@ def new (ip : IPAddr) : IOSim σ (Host σ) := do
     return .ok w.disks.size
   return { id, ip }
 
-/-- Start a process, after a power failure by booting the machine. It should set up its state from
-the disk: what it shares through references with the outside is not lost in a crash. An exception
-escaping `main` ends the whole simulation. Throws if a process is running. -/
-def start (h : Host σ) (main : IOSim σ Unit) : IOSim σ Unit :=
-  startHost h.id (fun w => { w with
-    net := { w.net with hosts := w.net.hosts.modify h.id ({ · with down := false }) } }) main
+/-- Start the main process, after a power failure by booting the machine. It should set up its state
+from the disk: what it shares through references with the outside is not lost in a crash. An
+exception escaping `main` ends the whole simulation. Throws if the last one is still running. -/
+def start (h : Host σ) (main : IOSim σ Unit) : IOSim σ Unit := do
+  let create : StateM World (Except IO.Error Nat) := do
+    let w ← get
+    if let some p := w.net.hosts[h.id]?.bind (·.process) then
+      if !w.procs[p]!.ended then
+        return .error (.userError "a process is already running on this host")
+    let p ← Procs.create h.id { env := w.procs[0]!.env }
+    Net.modifyHost h.id ({ · with down := false, process := p })
+    return .ok p
+  if let .error e ← startProcess create main then throw e
 
-/-- End the process, as by `kill -9`. The operating system closes its sockets and keeps the files as
-they are; only what handles have buffered is lost. -/
+private def onMain (h : Host σ) (act : Nat → StateM World (List Nat)) : StateM World (List Nat) := do
+  match (← get).net.hosts[h.id]?.bind (·.process) with
+  | some p => act p
+  | none => return []
+
+/-- End the main process, as by `kill -9`. The operating system closes its sockets and keeps the
+files as they are; only what handles have buffered is lost. Its children go on. -/
 def kill (h : Host σ) : IOSim σ Unit :=
-  stopHost h.id s!"kill process on {h.ip}" fun w =>
-    let (_, w') := (do Net.endProcess h.id; Disk.endProcess : StateM World Unit) { w with host := h.id }
-    { w' with host := w.host }
+  stopProcesses s!"kill process on {h.ip}" (onMain h Procs.kill)
 
-/-- Send a signal to the process. If it does not wait for it, the default action applies, which is to
-do nothing for some signals, and to end the process for the others. -/
-def signal (h : Host σ) (s : Std.Async.Signal) : IOSim σ Unit := do
-  if !(← worldOp s!"send {repr s} to {h.ip}" (Net.sendSignal h.id s)) then h.kill
+/-- Send a signal to the main process. If it does not wait for it, the default action applies, which
+is to do nothing for some signals, and to end the process for the others. -/
+def signal (h : Host σ) (s : Std.Async.Signal) : IOSim σ Unit :=
+  stopProcesses s!"send {repr s} to {h.ip}" (onMain h (Procs.signal · s))
 
 /-- Set how many milliseconds the wall clock is ahead of the true time. -/
 def setClock (h : Host σ) (ahead : Int) : IOSim σ Unit :=
@@ -242,9 +319,7 @@ def setDiskFull (h : Host σ) (full : Bool) : IOSim σ Unit :=
 
 /-- Cut the power. Peers are not told, and files lose what was not synced, see `IOSim.Disk`. -/
 def powerOff (h : Host σ) : IOSim σ Unit :=
-  stopHost h.id s!"power failure on {h.ip}" fun w =>
-    let (_, w') := (do Net.powerOff h.id; Disk.powerFailure : StateM World Unit) { w with host := h.id }
-    { w' with host := w.host }
+  stopProcesses s!"power failure on {h.ip}" (Procs.powerOff h.id)
 
 end Host
 end IOSim

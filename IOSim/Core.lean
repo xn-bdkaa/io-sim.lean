@@ -1,5 +1,5 @@
 import IOSim.Classes
-import IOSim.Network
+import IOSim.Process
 
 /-!
 # The `IOSim` monad
@@ -57,16 +57,22 @@ inductive Prog where
   | sleep (ms : Nat) (k : Unit → Prog)
   | now (k : Nat → Prog)
   | rand (lo hi : Nat) (k : Nat → Prog)
-  /-- Print a line to the standard output or error. -/
-  | print (error : Bool) (s : String) (k : Unit → Prog)
+  /-- Print to the standard output or error. `k` is told whether what has been printed so far should be
+  written to a pipe now. -/
+  | print (error : Bool) (s : String) (k : Bool → Prog)
   /-- End the process. -/
   | exit (code : UInt8)
   /-- An action on the simulated network, disk, or system. -/
   | world (name : String) (act : World → Prog × World)
-  /-- Start a process on a host that has none, after `act`. -/
-  | startHost (host : Nat) (act : World → World) (child k : Prog)
-  /-- Perform `act`, then end every thread on a host. -/
-  | stopHost (host : Nat) (name : String) (act : World → World) (k : Prog)
+  /-- Start the main thread of a process that `act` has created. -/
+  | startProcess (act : World → Except IO.Error Nat × World) (main : Prog)
+      (k : Except IO.Error Nat → Prog)
+  /-- The same with a program from the configuration, if there is one with this name. -/
+  | startProgram (name : String) (args : List String)
+      (act : World → (Nat × Option Nat × Option Nat × Option Nat) × World)
+      (k : Option (Nat × Option Nat × Option Nat × Option Nat) → Prog)
+  /-- Perform `act`, then end every thread of the processes it returns. -/
+  | stopProcesses (name : String) (act : World → List Nat × World) (k : Prog)
 
 instance : Inhabited Prog := ⟨.throw (.userError "default")⟩
 
@@ -291,16 +297,49 @@ def Internal.worldOp (name : String) (act : StateM World α) : IOSim σ α :=
 def Internal.netTask (cell : Nat) (wrap : α → β) : Task σ (Except IO.Error β) :=
   .cell cell fun x => (x.get (Except IO.Error α)).map (·.map wrap)
 
-def Internal.startHost (host : Nat) (act : World → World) (x : IOSim σ Unit) : IOSim σ Unit :=
-  ⟨fun k => .startHost host act (x.run fun a => .finish (.mk a)) (k ())⟩
+def Internal.startProcess (act : StateM World (Except IO.Error Nat)) (x : IOSim σ Unit) :
+    IOSim σ (Except IO.Error Nat) :=
+  ⟨.startProcess act (x.run fun a => .finish (.mk a))⟩
 
-/-- Print to the standard error. -/
-def Internal.printError (s : String) : IOSim σ Unit := ⟨.print true s⟩
+def Internal.startProgram (name : String) (args : List String)
+    (act : StateM World (Nat × Option Nat × Option Nat × Option Nat)) :
+    IOSim σ (Option (Nat × Option Nat × Option Nat × Option Nat)) :=
+  ⟨.startProgram name args act⟩
+
+/-- Block the thread, without lending its worker, until the cell is resolved. -/
+def Internal.awaitCell (cell : Nat) : IOSim σ Unit :=
+  atomic "wait for" cell fun _ h => match h[cell]? with
+    | some (.task (some _) _) => .done h ()
+    | _ => .block [cell]
+
+/-- Write to a pipe, waiting for room. -/
+partial def Internal.writePipe (i : Nat) (data : ByteArray) : IOSim σ Unit := do
+  if data.isEmpty then return
+  match ← worldOp s!"write to pipe {i}" (Procs.writePipe i data) with
+  | .error e => throw e
+  | .ok (_, none) => return
+  | .ok (rest, some cell) => awaitCell cell; writePipe i rest
+
+/-- Read from a pipe until `amount`, given what has been read and what there is, says that it is
+enough, or the end. -/
+partial def Internal.readPipe (i : Nat) (amount : ByteArray → ByteArray → Nat × Bool)
+    (read : ByteArray := .empty) : IOSim σ ByteArray := do
+  match ← worldOp s!"read from pipe {i}" (Procs.readPipe i (amount read · |>.1)) with
+  | .eof => return read
+  | .wait cell => awaitCell cell; readPipe i amount read
+  | .data b => if (amount read b).2 then return read ++ b else readPipe i amount (read ++ b)
+
+def Internal.flushStdio (error : Bool) : IOSim σ Unit := do
+  if let some (i, data) ← worldOp "flush" (Procs.takeStdio error) then writePipe i data
+
+/-- Print to the standard output or error. -/
+def Internal.printTo (error : Bool) (s : String) : IOSim σ Unit := do
+  if ← (⟨.print error s⟩ : IOSim σ Bool) then flushStdio error
 
 def Internal.exit (code : UInt8) : IOSim σ α := ⟨fun _ => .exit code⟩
 
-def Internal.stopHost (host : Nat) (name : String) (act : World → World) : IOSim σ Unit :=
-  ⟨fun k => .stopHost host name act (k ())⟩
+def Internal.stopProcesses (name : String) (act : StateM World (List Nat)) : IOSim σ Unit :=
+  ⟨fun k => .stopProcesses name act (k ())⟩
 
 /-! ## Instance -/
 
@@ -371,6 +410,31 @@ instance : MonadConc (IOSim σ) where
     return (fun _ => ()) <$> t
   monoNanosNow := ⟨.now⟩
   rand lo hi := ⟨.rand lo hi⟩
-  println s := ⟨.print false s⟩
+  println s := printTo false (s.push '\n')
 
+/-- A program that simulated processes can start, see `Config.programs`. -/
+structure Program where
+  private mk ::
+  private run : List String → Prog
+
+def Internal.Program.prog (p : Program) (args : List String) : Prog := p.run args
+
+namespace Program
+
+/-- A program with this `main` function, which gets the arguments and returns the exit code. -/
+def ofMain (main : ∀ σ, List String → IOSim σ UInt32) : Program := ⟨fun args =>
+  let prog : IOSim Unit Unit := do
+    let code ← try main Unit args
+      catch e => do printTo true s!"uncaught exception: {e}\n"; pure 1
+    worldOp s!"return {code}" do Procs.modifyProc (← get).process ({ · with code })
+  prog.run fun a => .finish (.mk a)⟩
+
+/-- A program that does nothing but to give this output. -/
+def ofOutput (f : List String → IO.Process.Output) : Program := ofMain fun _ args => do
+  let out := f args
+  printTo false out.stdout
+  printTo true out.stderr
+  return out.exitCode
+
+end Program
 end IOSim

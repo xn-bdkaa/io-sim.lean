@@ -47,14 +47,15 @@ namespace Conc.FS
 variable {m : Type → Type} [MonadConc m] [MonadFS m]
 
 export MonadFS (readBinFile writeBinFile rename removeFile pathExists renameIfNew hardLink metadata
-  createDir removeDir readDir createTempFile createTempDir)
+  createDir removeDir readDir createTempDir)
 
 /-- Make the contents of a file, or the names in a directory, survive a power failure. In `IO` this
 runs the `sync` program of coreutils, since Lean does not offer `fsync`; that costs about a
 millisecond on top of the disk's own time. -/
 def syncPath (path : FilePath) : m Unit := MonadFS.syncPath path
 
-abbrev Handle (m : Type → Type) [MonadConc m] [MonadFS m] : Type := MonadFS.Handle m
+/-- Not reducible, so that `h.read` is found for the handles of a child process. -/
+def Handle (m : Type → Type) [MonadConc m] [MonadFS m] : Type := MonadFS.Handle m
 
 namespace Handle
 def mk (path : FilePath) (mode : IO.FS.Mode) : m (Handle m) := MonadFS.openHandle path mode
@@ -87,6 +88,9 @@ def readToEnd (h : Handle m) : m String := do
   | some s => return s
   | none => throw (.userError "Tried to read from handle containing non UTF-8 data.")
 end Handle
+
+/-- A new empty file, open for writing. -/
+def createTempFile : m (Handle m × FilePath) := MonadFS.createTempFile
 
 /-- Open a file for the duration of `f`. The handle must not leave `f`. -/
 def withFile (path : FilePath) (mode : IO.FS.Mode) (f : Handle m → m α) : m α := do

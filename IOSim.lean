@@ -5,6 +5,7 @@ import IOSim.ChannelClasses
 import IOSim.NetClasses
 import IOSim.FSClasses
 import IOSim.SystemClasses
+import IOSim.ProcessClasses
 import IOSim.Lifted
 import IOSim.Sync
 import IOSim.RealIO

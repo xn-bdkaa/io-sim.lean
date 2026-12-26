@@ -134,7 +134,7 @@ def crashTest (σ : Type) : IOSim σ (Option String) := do
 ```
 
 `h.signal .sigterm` sends a signal, `h.setClock` changes the wall clock, `h.setDiskFull` makes writes fail.
-`kill` closes the sockets of the process as the operating system would; after `powerOff` peers notice
+Children of a killed process go on, but not after `powerOff`. `kill` closes the sockets of the process as the operating system would; after `powerOff` peers notice
 only by timeouts, or by a reset once the machine is back. A process should share no references with its
 earlier self, because those survive a crash.
 
@@ -152,8 +152,36 @@ runs, at some milliseconds each. The seed it prints then reproduces the failure 
 ## The rest of the system
 
 `[MonadSystem m]` has the standard input and error, environment variables, the wall clock, random bytes,
-signals, `Process.exit` and `Process.output`. In a simulation, `Config` says what is typed in, which
-variables exist, and what running a program gives.
+signals and `Process.exit`. In a simulation, `Config` says what is typed in and which variables exist.
+
+`[MonadProcess m]` has child processes with pipes: `Process.spawn`, `output` and `run`. A simulated child is
+itself a program over these classes, which in `IO` would be the `main` of an executable:
+
+```lean
+import IOSim
+open Conc IOSim
+
+/-- Prints its input in capitals. -/
+def upper (m : Type → Type) [MonadConc m] [MonadSystem m] : m UInt32 := do
+  while true do
+    let line ← readLine
+    if line.isEmpty then break
+    print line.toUpper
+  return 0
+
+def ask (m : Type → Type) [MonadConc m] [MonadFS m] [MonadProcess m] : m String := do
+  let child ← Process.spawn { cmd := "upper", stdin := .piped, stdout := .piped }
+  child.stdin.putStr "hello\n"
+  child.stdin.flush
+  child.stdout.getLine
+
+#eval toString (runSim (config := { programs := [("upper", .ofMain fun _ _ => upper _)] })
+  fun _ => ask _).outcome   -- deadlock: `upper` has to call `flushStdout`
+```
+
+A process has its own threads, workers, sockets and streams. Output to a pipe is held back until it is
+flushed, pipes hold 65536 bytes, and exit codes are those of Linux. To let a child see the end of its
+input, use `child.closeStdin`, which returns the child without it; there is no `takeStdin`.
 
 ## Porting a program
 
@@ -172,7 +200,8 @@ variables exist, and what running a program gives.
 | `Std.Async.Async α`, `ContextAsync α` | `Async m α`, `ContextT (Async m) α` |
 | `Std.Async.Selector α`, `Selectable.one`, `Interval` | `Selector m α`, the same, `Interval m` |
 | `Std.Async.TCP`, `UDP`, `DNS.getAddrInfo`, `Signal.Waiter` | `TCP.Socket`, `UDP.Socket`, the same, `Signal.Waiter m` |
-| `IO.FS.*`, `IO.Process.output`, `exit`, `IO.getEnv` | `FS.*`, `Process.output`, `exit`, `getEnv` |
+| `IO.FS.*`, `IO.getEnv`, `IO.print`, `(← IO.getStdin).getLine` | `FS.*`, `getEnv`, `print`, `readLine` |
+| `IO.Process.spawn`, `output`, `run`, `exit` | `Process.spawn`, the same |
 | `IO.sleep`, `monoMsNow`, `monoNanosNow`, `rand`, `println` | the same without `IO.` |
 
 Code written directly in `IO` has to be generalised first; it cannot be simulated as it is.
@@ -180,13 +209,15 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 ## Limits
 
 - Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`; the `Sleep` timer
-  that can be reset, `Watchdog`, and errors other than `IO.Error` in `Async`; processes that run alongside
-  (`spawn`), `getNameInfo`, and information about users, processors and memory.
+  that can be reset, `Watchdog`, and errors other than `IO.Error` in `Async`; `getNameInfo`, and
+  information about users, processors and memory.
 - In `IO`, the primitives and `CloseableChannel` are those of Lean. `Async`, selectors, and the other
   structures of `Std.Sync` are ports of the algorithms in `Std`.
 - Dropping the last reference to a task or promise has no effect in a simulation. In reality it
   cancels the task, or makes the promise's `result?` be `none`.
 - Condition variables never wake spuriously, and `notifyOne` wakes the thread that waited longest.
+- Child processes ignore `cwd` and `setsid`. A process that writes to a pipe whose reader has merely been
+  dropped blocks once it is full; in reality it gets an error.
 - Computation takes no simulated time, and one that diverges between two effects hangs the simulation.
 - Network: links are symmetric and have unlimited bandwidth, there is no multicast or keep-alive,
   and unknown addresses refuse connections rather than being unreachable. `explore` varies
@@ -198,10 +229,11 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 
 ## Layout
 
-- The interface: `Classes`, `Select`, `ChannelClasses`, `NetClasses`, `FSClasses`, `SystemClasses`.
+- The interface: `Classes`, `Select`, `ChannelClasses`, `NetClasses`, `FSClasses`, `SystemClasses`,
+  `ProcessClasses`.
 - On top of it: `Async`, `Lifted` (the other classes for `Async`), `Sync` (`Std.Sync`).
 - `RealIO` and `StdBridge`: the `IO` instances.
-- The simulator: `Core` and `Instances` (the monad), `Network` and `Disk` (the models), `Run` (the
+- The simulator: `Core` and `Instances` (the monad), `Network`, `Disk` and `Process` (the models), `Run` (the
   scheduler), `Explore`.
 
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.

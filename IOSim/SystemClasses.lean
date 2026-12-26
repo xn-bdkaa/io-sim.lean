@@ -5,7 +5,12 @@ import IOSim.Select
 /-! # The rest of the system, abstracted over the monad -/
 
 class MonadSystem (m : Type → Type) [MonadConc m] where
-  eprintln : String → m Unit
+  /-- Print without a line break. -/
+  print : String → m Unit
+  eprint : String → m Unit
+  /-- If the standard output is a pipe, what is printed only arrives after this, after some kilobytes, or
+  at the end of the process. -/
+  flushStdout : m Unit
   /-- The next line of the standard input with its line break, or nothing at the end. -/
   readLine : m String
   getEnv : String → m (Option String)
@@ -14,8 +19,6 @@ class MonadSystem (m : Type → Type) [MonadConc m] where
   getRandomBytes : USize → m ByteArray
   /-- End the process at once. -/
   exit : UInt8 → m α
-  /-- Run a program and wait for its end. -/
-  processOutput : IO.Process.SpawnArgs → m IO.Process.Output
   SignalWaiter : Type
   newSignalWaiter : Std.Async.Signal → (repeating : Bool) → m SignalWaiter
   waitSignal : SignalWaiter → m (MonadConc.Task m (Except IO.Error Int))
@@ -24,17 +27,12 @@ class MonadSystem (m : Type → Type) [MonadConc m] where
 namespace Conc
 variable {m : Type → Type} [MonadConc m] [MonadSystem m]
 
-export MonadSystem (eprintln readLine getEnv getTimestamp getRandomBytes)
+export MonadSystem (print eprint flushStdout readLine getEnv getTimestamp getRandomBytes)
+
+def eprintln (s : String) : m Unit := eprint (s.push '\n')
 
 namespace Process
 def exit (code : UInt8) : m α := MonadSystem.exit code
-def output (args : IO.Process.SpawnArgs) : m IO.Process.Output := MonadSystem.processOutput args
-/-- The standard output of a program, which has to succeed. -/
-def run (args : IO.Process.SpawnArgs) : m String := do
-  let out ← output args
-  if out.exitCode != 0 then
-    throw (.userError s!"process '{args.cmd}' exited with code {out.exitCode}")
-  return out.stdout
 end Process
 
 namespace Signal

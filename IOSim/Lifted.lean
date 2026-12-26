@@ -3,6 +3,7 @@ import IOSim.NetClasses
 import IOSim.FSClasses
 import IOSim.SystemClasses
 import IOSim.ChannelClasses
+import IOSim.ProcessClasses
 
 /-! # Channels, sockets, files and the system in `Async` and `ReaderT` -/
 
@@ -91,17 +92,27 @@ local macro "lift_instances " n:term " via " up:term : command => `(
     syncPath p := $up (MonadFS.syncPath p)
 
   instance [MonadSystem m] : MonadSystem $n where
-    eprintln s := $up (MonadSystem.eprintln s)
+    print s := $up (MonadSystem.print s)
+    eprint s := $up (MonadSystem.eprint s)
+    flushStdout := $up MonadSystem.flushStdout
     readLine := $up MonadSystem.readLine
     getEnv s := $up (MonadSystem.getEnv s)
     getTimestamp := $up MonadSystem.getTimestamp
     getRandomBytes n := $up (MonadSystem.getRandomBytes n)
     exit code := $up (MonadSystem.exit code)
-    processOutput args := $up (MonadSystem.processOutput args)
     SignalWaiter := MonadSystem.SignalWaiter m
     newSignalWaiter s r := $up (MonadSystem.newSignalWaiter s r)
     waitSignal w := $up (MonadSystem.waitSignal w)
     stopSignal w := $up (MonadSystem.stopSignal w)
+
+  instance [MonadFS m] [MonadProcess m] : MonadProcess $n where
+    Process := MonadProcess.Process m
+    spawn args := $up (MonadProcess.spawn args)
+    closeStdin p := $up (MonadProcess.closeStdin p)
+    wait p := $up (MonadProcess.wait p)
+    tryWait p := $up (MonadProcess.tryWait p)
+    kill p force := $up (MonadProcess.kill p force)
+    pid p := MonadProcess.pid (m := m) p
   end)
 
 namespace Async

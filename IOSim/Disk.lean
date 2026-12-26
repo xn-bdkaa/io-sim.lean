@@ -184,7 +184,8 @@ def openFile (path : FilePath) (mode : IO.FS.Mode) : E Nat := do
 def openHandle (path : FilePath) (mode : IO.FS.Mode) : E Nat := do
   let file ← openFile path mode
   let h := (← disk).handles.size
-  modifyDisk fun d => { d with handles := d.handles.push { file, mode } }
+  let process := (← get).process
+  modifyDisk fun d => { d with handles := d.handles.push { file, mode, process } }
   return h
 
 def handle (h : Nat) : M Handle := return (← disk).handles[h]!
@@ -256,7 +257,9 @@ def watchLock (h : Nat) : M Nat := do
   return cell
 
 def unlock (h : Nat) : M Unit := do
-  let i := (← handle h).file
+  let x ← handle h
+  if x.pipe.isSome then return
+  let i := x.file
   let waiters := (← file i).lockWaiters
   modifyFile i fun f => { f with locks := f.locks.filter (·.handle != h), lockWaiters := [] }
   for c in waiters do Net.resolve c (.ok ())
@@ -285,20 +288,16 @@ def syncPath (path : FilePath) : E Unit := do
     let (now, later) := d.pendingNames.partition (·.directories.contains dir)
     { d with durableNames := now.foldl NameOp.apply d.durableNames, pendingNames := later }
 
-/-- The process has ended, and its locks with it. -/
-def endProcess : M Unit := modifyDisk fun d => { d with
-  handles := #[], files := d.files.map ({ · with locks := [], lockWaiters := [] }) }
 
 /-- Lose what is not durable, except for a random part. -/
 def powerFailure : M Unit := do
-  endProcess
   let d ← disk
   let files ← d.files.mapM fun f => do
     let kept ← Net.random 0 f.pending.length
     let mut data := (f.pending.take kept).foldl FileOp.apply f.durable
     if let some (FileOp.write off b) := f.pending[kept]? then
       data := FileOp.apply data (.write off (b.extract 0 (← Net.random 0 b.size)))
-    return { f with data, durable := data, pending := [] }
+    return { f with data, durable := data, pending := [], locks := [], lockWaiters := [] }
   let kept ← Net.random 0 d.pendingNames.length
   let names := (d.pendingNames.take kept).foldl NameOp.apply d.durableNames
   -- What is in a lost directory is lost.

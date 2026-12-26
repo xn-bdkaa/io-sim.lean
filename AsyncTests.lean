@@ -272,7 +272,7 @@ def readersWriter (m : Type → Type) [MonadConc m] : m (Bool × Nat) := do
 
 #guard let config := {
     stdin := ["Ada"], env := [("GREETING", "Hello")]
-    runProcess := fun args => .ok { exitCode := 0, stdout := args.cmd ++ " ran", stderr := "" } }
+    programs := [("ls", .ofOutput fun _ => { exitCode := 0, stdout := "ls ran", stderr := "" })] }
   let r := runSim (config := config) fun σ => (do
     let name := (← readLine).trimAscii.toString
     println s!"{(← getEnv "GREETING").getD "?"}, {name}"

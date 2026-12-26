@@ -9,6 +9,7 @@ import IOSim.FSClasses
 import IOSim.SystemClasses
 import IOSim.ChannelClasses
 import IOSim.StdBridge
+import IOSim.ProcessClasses
 
 /-! # Running for real: every operation is the one from `IO` or `Std` -/
 
@@ -144,14 +145,33 @@ instance : MonadFS IO where
     let _ ← IO.Process.run { cmd := "sync", args := #["--", p.toString] }
 
 instance : MonadSystem IO where
-  eprintln s := IO.eprintln s
+  print s := IO.print s
+  eprint s := IO.eprint s
+  flushStdout := do (← IO.getStdout).flush
   readLine := do (← IO.getStdin).getLine
   getEnv s := IO.getEnv s
   getTimestamp := Std.Time.Timestamp.now
   getRandomBytes n := IO.getRandomBytes n
   exit code := IO.Process.exit code
-  processOutput args := IO.Process.output args
   SignalWaiter := Std.Async.Signal.Waiter
   newSignalWaiter s repeating := Std.Async.Signal.Waiter.mk s repeating
   waitSignal w := w.wait
   stopSignal w := w.stop
+
+private def handle? : (s : IO.Process.Stdio) → s.toHandleType → Option IO.FS.Handle
+  | .piped, h => some h
+  | .inherit, _ | .null, _ => none
+
+instance : MonadProcess IO where
+  Process := (cfg : IO.Process.StdioConfig) × IO.Process.Child cfg
+  spawn args := do
+    let c ← IO.Process.spawn args
+    return (⟨_, c⟩, handle? _ c.stdin, handle? _ c.stdout, handle? _ c.stderr)
+  closeStdin | ⟨_, c⟩ => do
+    -- The handle is dropped here.
+    let (_, c) ← c.takeStdin
+    return ⟨_, c⟩
+  wait c := c.2.wait
+  tryWait c := c.2.tryWait
+  kill c force := c.2.kill force
+  pid c := c.2.pid

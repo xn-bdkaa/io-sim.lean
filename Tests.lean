@@ -3,6 +3,7 @@ import NetTests
 import HostTests
 import RaftTests
 import AsyncTests
+import ProcessTests
 
 /-! The simulations are checked at build time by `#guard`; `lake test` runs the programs in `IO`
 (some of the results expected there need at least two workers). -/
@@ -281,6 +282,10 @@ def expect [BEq α] [ToString α] (name : String) (x : IO α) (want : α) : IO B
   return got == want
 
 def main (args : List String) : IO UInt32 := do
+  if args.head? == some "child" then return ← ProcessTests.child IO (args.drop 1)
+  if let ["writeThenRead", n] := args then
+    IO.println (← ProcessTests.writeThenRead IO (← IO.appPath).toString n.toNat!)
+    return 0
   if args == ["condvar"] then needsTwoWorkers IO false; return 0
   if args == ["wait"] then needsTwoWorkers IO true; return 0
   let results := [
@@ -301,5 +306,6 @@ def main (args : List String) : IO UInt32 := do
   let files ← HostTests.main
   let raft ← RaftTests.main
   let async ← AsyncTests.main
+  let processes ← ProcessTests.main
   -- `udpSum` and Raft leave servers behind, which would keep the process alive.
-  IO.Process.exit (if net && files && raft && async && results.all id then 0 else 1)
+  IO.Process.exit (if net && files && raft && async && processes && results.all id then 0 else 1)

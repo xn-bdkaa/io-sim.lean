@@ -70,6 +70,45 @@ Simulated hosts are IP addresses; bind sockets, clients too, to different ones t
   connections, resets and backpressure follow Linux: `lake test` runs a list of corner cases on real
   sockets and in the simulator, and compares them.
 
+## Files
+
+`[MonadFS m]` has `readFile`, `writeFile`, `rename`, `removeFile`, `pathExists` and `Handle` from
+`IO.FS`, in the namespace `Conc.FS`, plus `syncPath`. **Lean has no `fsync`**: `Handle.flush` passes data
+to the operating system, which protects it from the end of the process but not from a power failure. In
+`IO`, `syncPath` therefore runs the `sync` program of coreutils, on a file or a directory.
+
+In a simulation, a power failure keeps an arbitrary first part of the unsynced writes to each file and of
+the unsynced changes to names. To replace a file safely: write a new one, sync it, rename it, sync the
+directory. A program that starts has to sync what it finds before relying on it, since its predecessor
+may have been killed before it could.
+
+## Hosts
+
+For tests, a simulation can run processes on machines that crash:
+
+```lean
+import IOSim
+open Conc IOSim Std.Net
+
+def crashTest (σ : Type) : IOSim σ (Option String) := do
+  let h : Host σ ← Host.new (.v4 (.ofParts 10 0 0 1))   -- has its own disk and address
+  h.start do                                            -- a process, with its own worker pool
+    FS.writeFile "new" "data"
+    FS.rename "new" "file"                              -- bug: not synced
+  sleep 10
+  h.powerOff                                            -- or `h.kill`, like `kill -9`
+  let found : Promise (IOSim σ) (Option String) ← Promise.new
+  h.start do
+    found.resolve (← if ← FS.pathExists "file" then some <$> FS.readFile "file" else pure none)
+  wait found.result!
+
+#eval IO.println (fuzz crashTest (·.value?.any (· != some ""))).pretty   -- finds an empty file
+```
+
+`kill` closes the sockets of the process as the operating system would; after `powerOff` peers notice
+only by timeouts, or by a reset once the machine is back. A process should share no references with its
+earlier self, because those survive a crash.
+
 ## Porting a program
 
 | `IO` | `MonadConc m` |
@@ -90,19 +129,21 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 
 - Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`, `Std.Async`
   (selectors, signals, DNS, and its monads; sockets have their own interface), `Std.Channel`, `Broadcast`, `Barrier`, `Notify`, `SharedMutex`,
-  `RecursiveMutex`, files and processes.
+  `RecursiveMutex`, processes.
 - Dropping the last reference to a task or promise has no effect in a simulation. In reality it
   cancels the task, or makes the promise's `result?` be `none`.
 - Condition variables never wake spuriously, and `notifyOne` wakes the thread that waited longest.
 - Computation takes no simulated time, and one that diverges between two effects hangs the simulation.
-- Network: links are symmetric and have unlimited bandwidth, there is no multicast, keep-alive or crash
-  of a host, and unknown addresses refuse connections rather than being unreachable. `explore` varies
+- Network: links are symmetric and have unlimited bandwidth, there is no multicast or keep-alive,
+  and unknown addresses refuse connections rather than being unreachable. `explore` varies
   the order of threads, not what the network does; use `fuzz` for that.
+- Files: there are no directories (every one exists), locks, or I/O errors. `syncPath` takes 1 to 10 ms;
+  other file operations take no time. Handles are not flushed when dropped, unlike in reality.
 - `explore` does not recognise equivalent schedules, unlike Haskell's `IOSimPOR`.
 
 ## Layout
 
-`Classes` and `NetClasses` (the interface), `RealIO` (its `IO` instance), `Core` and `Instances` (its `IOSim` instance),
+`Classes`, `NetClasses` and `FSClasses` (the interface), `RealIO` (its `IO` instance), `Core` and `Instances` (its `IOSim` instance),
 `Sync` (algorithms of `Std.Sync` over the interface), `Network` (the model of
-TCP and UDP), `Run` (the scheduler), `Explore`.
+TCP and UDP), `Disk` (that of files), `Run` (the scheduler), `Explore`.
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.

@@ -58,8 +58,12 @@ inductive Prog where
   | now (k : Nat → Prog)
   | rand (lo hi : Nat) (k : Nat → Prog)
   | println (s : String) (k : Unit → Prog)
-  /-- An action on the simulated network. -/
-  | net (name : String) (act : World → Prog × World)
+  /-- An action on the simulated network or disk. -/
+  | world (name : String) (act : World → Prog × World)
+  /-- Start a process on a host that has none, after `act`. -/
+  | startHost (host : Nat) (act : World → World) (child k : Prog)
+  /-- Perform `act`, then end every thread on a host. -/
+  | stopHost (host : Nat) (name : String) (act : World → World) (k : Prog)
 
 instance : Inhabited Prog := ⟨.throw (.userError "default")⟩
 
@@ -214,14 +218,20 @@ private def Task.id? : Task σ α → Option Nat
 
 private def newPromise : IOSim σ (Promise σ α) := alloc "new promise" (.task none false) .mk
 
-/-! ## For the network -/
+/-! ## For the network, disks and hosts -/
 
-def Internal.netOp (name : String) (act : StateM World α) : IOSim σ α :=
-  ⟨fun k => .net name fun w => let (a, w) := act w; (k a, w)⟩
+def Internal.worldOp (name : String) (act : StateM World α) : IOSim σ α :=
+  ⟨fun k => .world name fun w => let (a, w) := act w; (k a, w)⟩
 
 /-- The task whose result the network will put in this cell. -/
 def Internal.netTask (cell : Nat) (wrap : α → β) : Task σ (Except IO.Error β) :=
   .cell cell fun x => (x.get (Except IO.Error α)).map (·.map wrap)
+
+def Internal.startHost (host : Nat) (act : World → World) (x : IOSim σ Unit) : IOSim σ Unit :=
+  ⟨fun k => .startHost host act (x.run fun a => .finish (.mk a)) (k ())⟩
+
+def Internal.stopHost (host : Nat) (name : String) (act : World → World) : IOSim σ Unit :=
+  ⟨fun k => .stopHost host name act (k ())⟩
 
 /-! ## Instance -/
 

@@ -137,6 +137,7 @@ structure Thread where
   /-- Where the result goes. -/
   cell : Nat
   prio : Task.Priority
+  host : Nat := 0
   handlers : List (IO.Error → Prog) := []
   status : Status := .runnable
 
@@ -154,6 +155,7 @@ structure State where
   timers : List (Nat × Nat) := []
   gen : StdGen
   net : Net
+  disks : Array Disk := #[{}]
   mainResult : Option Any := none
   /-- Latest first, as is `deviations`. -/
   trace : List Event := []
@@ -235,25 +237,38 @@ def notify (s : State) (written : List Nat) : State :=
         | _, _ => s
       | _ => s
 
-/-- A free worker takes the oldest thread among those of the highest priority. -/
+/-- A free worker takes the oldest thread among those of the highest priority. Every host has its
+own workers. -/
 def assignWorker? (s : State) : Option State := do
   let workers ← s.config.workers
-  let first ← s.pool.head?
-  let busy := s.threads.foldl (init := 0) fun n th =>
+  guard !s.pool.isEmpty
+  let busy host := s.threads.foldl (init := 0) fun n th =>
     let holdsWorker := th.prio ≤ Task.Priority.max && match th.status with
       | .runnable | .sleeping | .blocked _ false => true
       | _ => false
-    if holdsWorker then n + 1 else n
-  guard (busy < workers)
+    if holdsWorker && th.host == host then n + 1 else n
+  let ready := s.pool.filter fun t => s.threads[t]?.any fun th => busy th.host < workers
+  let first ← ready.head?
   let prio t := (s.threads[t]?.map (·.prio)).getD 0
-  let t := s.pool.foldl (fun best t => if prio t > prio best then t else best) first
+  let t := ready.foldl (fun best t => if prio t > prio best then t else best) first
   return { s with pool := s.pool.erase t }.wake t
 
-/-- Perform an action on the network, and wake the threads that waited for it. -/
-def onNet (s : State) (act : StateM World α) : α × State :=
-  let (a, w) := act { now := s.time, net := s.net, heap := s.heap }
+/-- Perform an action on the network or a disk, and wake the threads that waited for it. -/
+def onWorld (s : State) (host : Nat) (act : StateM World α) : α × State :=
+  let (a, w) := act { now := s.time, host, net := s.net, disks := s.disks, heap := s.heap }
   let events := w.log.map fun msg => { time := s.time, thread := none, kind := .network msg : Event }
-  (a, { s with net := w.net, heap := w.heap, trace := events ++ s.trace }.notify w.written)
+  (a, { s with net := w.net, disks := w.disks, heap := w.heap, trace := events ++ s.trace }.notify w.written)
+
+/-- End all threads of a host. -/
+def killThreads (s : State) (host : Nat) : State :=
+  let alive t := s.threads[t]?.any (·.host != host)
+  { s with
+    threads := s.threads.map fun th => if th.host != host then th else
+      { th with status := .finished, handlers := [], code := default }
+    current := s.current.filter alive
+    runq := s.runq.filter alive
+    pool := s.pool.filter alive
+    timers := s.timers.filter (alive ·.2) }
 
 def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
   let s := (s.log t .finish).modify t ({ · with status := .finished, handlers := [] })
@@ -289,7 +304,7 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .spawn prio child k =>
     let (c, cell) := (s.threads.size, s.heap.size)
     let s := (s.goto t (k cell)).log t (.spawn c)
-    let new : Thread := { code := child, cell, prio, status := .queued }
+    let new : Thread := { code := child, cell, prio, host := th.host, status := .queued }
     let s := { s with
       heap := s.heap.push (.task none false), threads := s.threads.push new
       -- The parent stays in front, but at this point the child may run first.
@@ -311,9 +326,25 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .rand lo hi k =>
     let (n, gen) := randNat s.gen lo hi
     .more ({ s with gen }.goto t (k n))
-  | .net name act =>
-    let (next, s) := (s.log t (.op { name })).onNet act
+  | .world name act =>
+    let (next, s) := (s.log t (.op { name })).onWorld th.host act
     .more { s.goto t next with current := none, runq := s.runq ++ [t] }
+  | .startHost host act child k =>
+    if s.threads.any fun th => th.host == host && th.status != .finished then
+      .more (s.goto t (.throw (.userError "a process is already running on this host")))
+    else
+      let (c, cell) := (s.threads.size, s.heap.size)
+      let s := ((s.goto t k).log t (.spawn c)).onWorld th.host (fun w => ((), act w)) |>.2
+      let new : Thread := { code := child, cell, prio := .dedicated, host, status := .queued }
+      let s := { s with
+        heap := s.heap.push (.task none false), threads := s.threads.push new
+        current := none, runq := t :: s.runq }
+      .more (s.start c)
+  | .stopHost host name act k =>
+    let s := ((s.goto t k).log t (.op { name })).onWorld th.host (fun w => ((), act w)) |>.2
+    -- The thread may itself be on this host, and end here.
+    let s := s.killThreads host
+    .more { s with runq := s.runq ++ s.current.toList, current := none }
   | .println msg k => .more ((s.goto t (k ())).log t (.println msg))
 
 /-- Run the thread at queue position `i`. -/
@@ -348,7 +379,7 @@ where
   wakeSleeper (time t : Nat) : State :=
     { s with time, timers := s.timers.tail }.wake t |>.log t .wake
   netEvent (time : Nat) (e : NetEvent) : State :=
-    ({ s with time, net := { s.net with events := s.net.events.tail } }.onNet (Net.handle e)).2
+    ({ s with time, net := { s.net with events := s.net.events.tail } }.onWorld 0 (Net.handle e)).2
 
 end State
 

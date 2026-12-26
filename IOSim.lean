@@ -1,5 +1,6 @@
 import IOSim.Classes
 import IOSim.NetClasses
+import IOSim.FSClasses
 import IOSim.RealIO
 import IOSim.Core
 import IOSim.Sync

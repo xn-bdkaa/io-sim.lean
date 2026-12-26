@@ -1,11 +1,13 @@
 import Std.Net.Addr
 import IOSim.Heap
+import IOSim.DiskData
 
 /-!
 # A model of TCP and UDP
 
-Hosts are IP addresses: a socket belongs to the host whose address it is bound to, or to
-`127.0.0.1` (`::1`) if it is not bound to one. Every address is available.
+Hosts are IP addresses. Code running on a `Host` can only use the address of that host. All other
+code can bind sockets to any address that is not that of a `Host`, and has `127.0.0.1` (`::1`) if it
+does not.
 
 * UDP datagrams can be delayed, lost, duplicated and hence reordered.
 * TCP is reliable: a lost segment is retransmitted with exponential backoff, holding up those behind
@@ -54,6 +56,7 @@ def invalidArgument (msg : String := "invalid argument") : IO.Error := .invalidA
 def brokenPipe : IO.Error := .resourceVanished 32 "broken pipe"
 def destinationRequired : IO.Error := .invalidArgument none 89 "destination address required"
 def messageTooLong : IO.Error := .resourceExhausted none 90 "message too long"
+def addressNotAvailable : IO.Error := .unsupportedOperation 99 "address not available"
 def addressInUse : IO.Error := .resourceBusy 98 "address already in use"
 def connectionAborted : IO.Error := .permissionDenied none 103 "software caused connection abort"
 def connectionReset : IO.Error := .resourceVanished 104 "connection reset by peer"
@@ -94,6 +97,7 @@ inductive Phase where
 /-- A TCP socket: a listener or an end of a connection. Fields called `cell`, or documented as
 such, hold the cell of an operation in progress. -/
 structure Tcp where
+  host : Nat := 0
   closed : Bool := false
   bound : Option SocketAddress := none
   -- Listener
@@ -140,6 +144,8 @@ structure Tcp where
   deriving Inhabited
 
 structure Udp where
+  host : Nat := 0
+  closed : Bool := false
   bound : Option SocketAddress := none
   remote : Option SocketAddress := none
   inbox : List (ByteArray × SocketAddress) := []
@@ -156,8 +162,15 @@ inductive NetEvent where
   | rejected (tcp : Nat)
   | datagram (src dst : SocketAddress) (bytes : ByteArray)
 
+structure HostState where
+  /-- `none` only for host 0, where everything runs that was not started on a `Host`. -/
+  ip : Option IPAddr := none
+  /-- After a power failure, until restarted. -/
+  down : Bool := false
+
 structure Net where
   config : Network
+  hosts : Array HostState := #[{}]
   gen : StdGen
   /-- Sorted by time. -/
   events : List (Nat × NetEvent) := []
@@ -168,10 +181,14 @@ structure Net where
   links : List (IPAddr × IPAddr × Link) := []
   cuts : List (IPAddr × IPAddr) := []
 
-/-- What a network action works on. -/
+/-- What an action on the network or a disk works on. -/
 structure World where
   now : Nat
+  /-- The host of the thread that performs the action. -/
+  host : Nat
   net : Net
+  /-- One for each host. -/
+  disks : Array Disk
   heap : Heap
   /-- Cells written so far, and messages for the trace, latest first. -/
   written : List Nat := []
@@ -237,15 +254,32 @@ def unspecified : AddressFamily → SocketAddress
 
 def isUnspecified (a : SocketAddress) : Bool := a.ipAddr == (unspecified a.family).ipAddr
 
-/-- Replace the unspecified address by that of the default host. -/
-def concrete (a : SocketAddress) : SocketAddress :=
-  if !isUnspecified a then a else match a with
-    | .v4 a => .v4 { a with addr := .ofParts 127 0 0 1 }
-    | .v6 a => .v6 { a with addr := .ofParts 0 0 0 0 0 0 0 1 }
+def hostIP? (net : Net) (host : Nat) : Option IPAddr := net.hosts[host]?.bind (·.ip)
 
-/-- Whether a socket bound to `bound` receives what is sent to `dst`. -/
-def accepts (bound dst : SocketAddress) : Bool :=
-  bound == dst || (bound.port == dst.port && bound.family == dst.family && isUnspecified bound)
+def withIP (port : UInt16) : IPAddr → SocketAddress
+  | .v4 addr => .v4 { addr, port }
+  | .v6 addr => .v6 { addr, port }
+
+/-- Replace the unspecified address by that of the host. -/
+def concrete (host : Nat) (a : SocketAddress) : M SocketAddress := do
+  if !isUnspecified a then return a
+  return match hostIP? (← get).net host, a with
+    | some ip, _ => withIP a.port ip
+    | none, .v4 a => .v4 { a with addr := .ofParts 127 0 0 1 }
+    | none, .v6 a => .v6 { a with addr := .ofParts 0 0 0 0 0 0 0 1 }
+
+/-- Whether a socket of `host` bound to `bound` receives what is sent to `dst`. -/
+def receives (net : Net) (host : Nat) (bound dst : SocketAddress) : Bool :=
+  bound == dst || (bound.port == dst.port && isUnspecified bound && match hostIP? net host with
+    | some ip => ip == dst.ipAddr
+    | none => bound.family == dst.family && !net.hosts.any (·.ip == some dst.ipAddr))
+
+/-- Whether a socket of `host` can be bound to `a`. -/
+def available (host : Nat) (a : SocketAddress) : M Bool := do
+  let net := (← get).net
+  return isUnspecified a || match hostIP? net host with
+    | some ip => a.ipAddr == ip
+    | none => !net.hosts.any (·.ip == some a.ipAddr)
 
 /-- Choose a port if none is given. -/
 def assignPort (a : SocketAddress) : M SocketAddress := do
@@ -259,8 +293,12 @@ def link (a b : SocketAddress) : M Link := do
   let same := fun (x, y) => (x, y) == (a.ipAddr, b.ipAddr) || (y, x) == (a.ipAddr, b.ipAddr)
   return (net.links.find? fun (x, y, _) => same (x, y)).elim net.config.link (·.2.2)
 
-def isCut (a b : SocketAddress) : M Bool := return (← get).net.cuts.any fun (x, y) =>
-  (x, y) == (a.ipAddr, b.ipAddr) || (y, x) == (a.ipAddr, b.ipAddr)
+def isCut (a b : SocketAddress) : M Bool := do
+  let net := (← get).net
+  let cut := net.cuts.any fun (x, y) =>
+    (x, y) == (a.ipAddr, b.ipAddr) || (y, x) == (a.ipAddr, b.ipAddr)
+  let down := net.hosts.any fun h => h.down && (h.ip == some a.ipAddr || h.ip == some b.ipAddr)
+  return cut || down
 
 def arrivalTime (a b : SocketAddress) : M Nat := do
   let l ← link a b
@@ -364,8 +402,9 @@ def closeConnection (s : Nat) : M Unit := do
   | _ => return
 
 def findListener (dst : SocketAddress) : M (Option Nat) := do
-  return (← get).net.tcp.findIdx? fun t =>
-    !t.closed && t.backlog.isSome && t.bound.any (accepts · dst)
+  let net := (← get).net
+  return net.tcp.findIdx? fun t =>
+    !t.closed && t.backlog.isSome && t.bound.any (receives net t.host · dst)
 
 /-- A segment from `s` has arrived. -/
 def deliver (s : Nat) (seg : Segment) : M Unit := do
@@ -378,7 +417,7 @@ def deliver (s : Nat) (seg : Segment) : M Unit := do
     | some l =>
       let new := (← get).net.tcp.size
       let conn : Tcp :=
-        { bound := dst, remote := src, phase := .connected, peer := s, listener := l }
+        { host := (← getTcp l).host, bound := dst, remote := src, phase := .connected, peer := s, listener := l }
       modifyNet fun n => { n with tcp := n.tcp.push conn }
       modifyTcp s ({ · with peer := new })
       transmit new .synAck
@@ -452,13 +491,15 @@ Those that take time return the cell their result will be in. -/
 
 def newTcp : M Nat := do
   let s := (← get).net.tcp.size
-  modifyNet fun n => { n with tcp := n.tcp.push {} }
+  let host := (← get).host
+  modifyNet fun n => { n with tcp := n.tcp.push { host } }
   return s
 
 def tcpBind (s : Nat) (addr : SocketAddress) : M (Except IO.Error Unit) := do
   let t ← getTcp s
   if t.closed then return .error Errno.badFileDescriptor
   if t.bound.isSome then return .error Errno.invalidArgument
+  if !(← available t.host addr) then return .error Errno.addressNotAvailable
   let addr ← assignPort addr
   modifyTcp s ({ · with bound := addr })
   return .ok ()
@@ -469,8 +510,12 @@ def listen (s : Nat) (backlog : Nat) : M (Except IO.Error Unit) := do
   let addr ← match t.bound with
     | some a => pure a
     | none => assignPort (unspecified .ipv4)
-  let used := (← get).net.tcp.zipIdx.any fun (o, i) =>
-    i != s && !o.closed && o.backlog.isSome && o.bound.any fun a => accepts a addr || accepts addr a
+  let net := (← get).net
+  let mine ← concrete t.host addr
+  let used ← net.tcp.zipIdx.anyM fun (o, i) => do
+    if i == s || o.closed || o.backlog.isNone then return false
+    let some a := o.bound | return false
+    return receives net o.host a mine || receives net t.host addr (← concrete o.host a)
   if used then return .error Errno.addressInUse
   modifyTcp s ({ · with bound := addr, backlog := some backlog })
   return .ok ()
@@ -508,8 +553,8 @@ def connect (s : Nat) (addr : SocketAddress) : M Nat := do
   | .connected => done (.ok ())
   | .failed => done (.error Errno.connectionAborted)
   | .fresh =>
-    let addr := concrete addr
-    let local_ ← assignPort (concrete (t.bound.getD (unspecified addr.family)))
+    let addr ← concrete t.host addr
+    let local_ ← assignPort (← concrete t.host (t.bound.getD (unspecified addr.family)))
     let cell ← newCell
     modifyTcp s ({ · with bound := local_, remote := addr, phase := .connecting cell })
     transmit s .syn
@@ -582,11 +627,14 @@ def tcpPeerName (s : Nat) : M (Except IO.Error SocketAddress) := do
 
 def newUdp : M Nat := do
   let s := (← get).net.udp.size
-  modifyNet fun n => { n with udp := n.udp.push {} }
+  let host := (← get).host
+  modifyNet fun n => { n with udp := n.udp.push { host } }
   return s
 
 def udpBind (s : Nat) (addr : SocketAddress) : M (Except IO.Error Unit) := do
-  if (← getUdp s).bound.isSome then return .error Errno.invalidArgument
+  let u ← getUdp s
+  if u.bound.isSome then return .error Errno.invalidArgument
+  if !(← available u.host addr) then return .error Errno.addressNotAvailable
   let addr ← assignPort addr
   modifyUdp s ({ · with bound := addr })
   return .ok ()
@@ -597,18 +645,21 @@ def udpAddress (s : Nat) (family : AddressFamily) : M SocketAddress := do
   return (← getUdp s).bound.getD (unspecified family)
 
 def udpConnect (s : Nat) (addr : SocketAddress) : M (Except IO.Error Unit) := do
-  if (← getUdp s).remote.isSome then return .error Errno.alreadyConnected
+  let u ← getUdp s
+  if u.remote.isSome then return .error Errno.alreadyConnected
   let _ ← udpAddress s addr.family
-  modifyUdp s ({ · with remote := concrete addr })
+  let addr ← concrete u.host addr
+  modifyUdp s ({ · with remote := addr })
   return .ok ()
 
 def udpSend (s : Nat) (data : ByteArray) (addr : Option SocketAddress) :
     M (Except IO.Error Unit) := do
-  let dst ← match addr, (← getUdp s).remote with
+  let u ← getUdp s
+  let dst ← match addr, u.remote with
     | some _, some _ => return .error Errno.alreadyConnected
     | none, none => return .error Errno.destinationRequired
-    | some a, none | none, some a => pure (concrete a)
-  let src := concrete (← udpAddress s dst.family)
+    | some a, none | none, some a => concrete u.host a
+  let src ← concrete u.host (← udpAddress s dst.family)
   if data.size > 65507 then return .error Errno.messageTooLong
   let l ← link src dst
   let copies := if ← chance l.duplicate then 2 else 1
@@ -640,7 +691,7 @@ def udpRecv (s : Nat) (size : Nat) : M Nat := do
 def datagram (src dst : SocketAddress) (data : ByteArray) : M Unit := do
   let net := (← get).net
   let target := (List.range net.udp.size).reverse.find? fun i => net.udp[i]?.any fun u =>
-    u.bound.any (accepts · dst) && u.remote.all (· == src)
+    !u.closed && u.bound.any (receives net u.host · dst) && u.remote.all (· == src)
   let lost why := log s!"udp {src} -> {dst}: {data.size} bytes lost ({why})"
   if ← isCut src dst then lost "cut" else
   let some s := target | lost "no socket"
@@ -660,6 +711,22 @@ def udpPeerName (s : Nat) : M (Except IO.Error SocketAddress) := do
   let u ← getUdp s
   if u.bound.isNone then return .error Errno.badFileDescriptor
   return u.remote.elim (.error Errno.notConnected) .ok
+
+/-! ## Hosts -/
+
+/-- The process on a host ends, and the operating system closes its sockets. -/
+def endProcess (host : Nat) : M Unit := do
+  let net := (← get).net
+  for (t, s) in net.tcp.zipIdx do if t.host == host then closeTcp s
+  modifyNet fun n => { n with
+    udp := n.udp.map fun u => if u.host == host then { u with closed := true } else u }
+
+/-- A host vanishes from the network without a word. -/
+def powerOff (host : Nat) : M Unit := modifyNet fun n => { n with
+  tcp := n.tcp.map fun t =>
+    if t.host == host then { t with closed := true, wire := [], unsent := .empty } else t
+  udp := n.udp.map fun u => if u.host == host then { u with closed := true } else u
+  hosts := n.hosts.modify host ({ · with down := true }) }
 
 def handle : NetEvent → M Unit
   | .arrival s => arrival s

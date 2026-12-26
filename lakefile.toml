@@ -8,7 +8,7 @@ name = "IOSim"
 
 [[lean_lib]]
 name = "Tests"
-roots = ["Tests", "NetTests"]
+roots = ["Tests", "NetTests", "HostTests"]
 
 [[lean_exe]]
 name = "tests"

@@ -1,6 +1,7 @@
 import Std.Async.TCP
 import Std.Async.UDP
 import IOSim.NetClasses
+import IOSim.FSClasses
 
 /-! # Running for real: every operation is the one from `IO` or `Std` -/
 
@@ -79,3 +80,17 @@ instance : MonadNet IO where
   udpRecvTask s n := (s.recv n).toIO
   udpSockName s := s.getSockName
   udpPeerName s := s.getPeerName
+
+instance : MonadFS IO where
+  Handle := IO.FS.Handle
+  openHandle p mode := IO.FS.Handle.mk p mode
+  handleWrite h d := h.write d
+  handleFlush h := h.flush
+  handleRead h n := h.read n
+  readBinFile p := IO.FS.readBinFile p
+  writeBinFile p d := IO.FS.writeBinFile p d
+  rename a b := IO.FS.rename a b
+  removeFile p := IO.FS.removeFile p
+  pathExists p := p.pathExists
+  syncPath p := do
+    let _ ← IO.Process.run { cmd := "sync", args := #["--", p.toString] }

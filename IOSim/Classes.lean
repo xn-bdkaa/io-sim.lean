@@ -1,4 +1,4 @@
-import Std.Sync.Channel
+import Init.System.Promise
 
 /-!
 # Lean's concurrency primitives, abstracted over the monad
@@ -31,6 +31,19 @@ class MonadConc (m : Type → Type) extends
   waitCondvar : Condvar → BaseMutex → m Unit
   notifyOne : Condvar → m Unit
   notifyAll : Condvar → m Unit
+  BaseSharedMutex : Type
+  newBaseSharedMutex : m BaseSharedMutex
+  writeLock : BaseSharedMutex → m Unit
+  tryWriteLock : BaseSharedMutex → m Bool
+  unlockWrite : BaseSharedMutex → m Unit
+  readLock : BaseSharedMutex → m Unit
+  tryReadLock : BaseSharedMutex → m Bool
+  unlockRead : BaseSharedMutex → m Unit
+  BaseRecursiveMutex : Type
+  newBaseRecursiveMutex : m BaseRecursiveMutex
+  lockRecursive : BaseRecursiveMutex → m Unit
+  tryLockRecursive : BaseRecursiveMutex → m Bool
+  unlockRecursive : BaseRecursiveMutex → m Unit
   -- Tasks
   Task : Type → Type
   [functorTask : Functor Task]
@@ -52,6 +65,8 @@ class MonadConc (m : Type → Type) extends
   promiseResult! : Promise α → Task α
   -- Time, randomness and output
   sleep : (ms : UInt32) → m Unit
+  /-- A task that finishes after this time, and needs no thread for it. -/
+  sleepTask : (ms : UInt32) → m (Task Unit)
   monoNanosNow : m Nat
   rand : (lo hi : Nat) → m Nat
   println : String → m Unit
@@ -59,7 +74,7 @@ class MonadConc (m : Type → Type) extends
 namespace Conc
 
 -- Operations that need no namespace of their own; they mirror `IO.*`.
-export MonadConc (mkRef wait cancel checkCanceled hasFinished sleep monoNanosNow rand println)
+export MonadConc (mkRef wait cancel checkCanceled hasFinished sleep sleepTask monoNanosNow rand println)
 
 abbrev Ref (m : Type → Type) [MonadConc m] (α : Type) : Type := MonadConc.Ref m α
 abbrev BaseMutex (m : Type → Type) [MonadConc m] : Type := MonadConc.BaseMutex m
@@ -99,6 +114,35 @@ def waitOk (t : Conc.Task m (Except IO.Error α)) : m α := do
   match ← wait t with
   | .ok a => pure a
   | .error e => throw e
+
+/-- The first result, and the other tasks. -/
+def waitAny' (tasks : List (Conc.Task m α))
+    (h : tasks.length > 0 := by exact Nat.zero_lt_succ _) : m (α × List (Conc.Task m α)) := do
+  let (i, a) ← waitAny (tasks.mapIdx fun i t => (fun a => (i, a)) <$> t) (by simpa using h)
+  return (a, tasks.eraseIdx i)
+
+/-- `mapTask`, ignoring the result. -/
+def chainTask (t : Conc.Task m α) (f : α → m Unit) (prio := Task.Priority.default) : m Unit :=
+  discard (mapTask f t prio)
+
+/-- Run `f` on the results of all tasks. -/
+def mapTasks (f : List α → m β) (tasks : List (Conc.Task m α)) (prio := Task.Priority.default) :
+    m (Conc.Task m (Except IO.Error β)) := go tasks []
+where
+  go : List (Conc.Task m α) → List α → m (Conc.Task m (Except IO.Error β))
+    | [], as => asTask (f as.reverse) prio
+    | [t], as => mapTask (fun a => f (a :: as).reverse) t prio
+    | t :: ts, as => bindTask t (fun a => go ts (a :: as)) prio
+
+/-- The result of a task that may fail, or `none` if it takes longer than `ms`. The task goes on
+regardless. -/
+def waitTimeout (t : Conc.Task m (Except IO.Error α)) (ms : UInt32) : m (Option α) := do
+  let timer ← sleepTask ms
+  -- A finished task wins over a finished timer.
+  match ← waitAny [some <$> t, (fun _ => none) <$> timer] with
+  | some (.ok a) => return some a
+  | some (.error e) => throw e
+  | none => return none
 
 def monoMsNow : m Nat := return (← monoNanosNow) / 1000000
 
@@ -178,53 +222,83 @@ def atomicallyOnce (x : Mutex m α) (cv : Condvar m) (pred : AtomicT α m Bool)
     while !(← pred) do cv.wait x.mutex
     k
 end Mutex
-end Conc
 
-/-! ## Channels
+/-! ## Other locks -/
 
-A class of its own because the `IO` instance is `Std.CloseableChannel` itself. -/
+namespace BaseSharedMutex
+def new : m (MonadConc.BaseSharedMutex m) := MonadConc.newBaseSharedMutex
+end BaseSharedMutex
 
-class MonadChannel (m : Type → Type) [MonadConc m] where
-  CloseableChannel : Type → Type
-  new : (capacity : Option Nat) → m (CloseableChannel α)
-  trySend : CloseableChannel α → α → m Bool
-  send : CloseableChannel α → α →
-    m (MonadConc.Task m (Except Std.CloseableChannel.Error Unit))
-  close : CloseableChannel α → m Unit
-  isClosed : CloseableChannel α → m Bool
-  tryRecv : CloseableChannel α → m (Option α)
-  recv : CloseableChannel α → m (MonadConc.Task m (Option α))
+/-- A lock that allows several readers or one writer. -/
+structure SharedMutex (m : Type → Type) [MonadConc m] (α : Type) where
+  private mk ::
+  private ref : Ref m α
+  mutex : MonadConc.BaseSharedMutex m
 
-namespace Conc
+namespace SharedMutex
+def new (a : α) : m (SharedMutex m α) :=
+  return { ref := ← MonadConc.mkGuardedRef a, mutex := ← BaseSharedMutex.new }
 
-/-- A FIFO channel: unbounded, a rendezvous (capacity 0), or buffered. -/
-abbrev CloseableChannel (m : Type → Type) [MonadConc m] [MonadChannel m] (α : Type) : Type :=
-  MonadChannel.CloseableChannel m α
+def atomically (x : SharedMutex m α) (k : AtomicT α m β) : m β := do
+  MonadConc.writeLock x.mutex
+  try k x.ref finally MonadConc.unlockWrite x.mutex
 
-namespace CloseableChannel
-variable {m : Type → Type} [MonadConc m] [MonadChannel m]
+def tryAtomically (x : SharedMutex m α) (k : AtomicT α m β) : m (Option β) := do
+  if ← MonadConc.tryWriteLock x.mutex then
+    try some <$> k x.ref finally MonadConc.unlockWrite x.mutex
+  else return none
 
-def new (capacity : Option Nat := none) : m (CloseableChannel m α) := MonadChannel.new capacity
-def trySend (c : CloseableChannel m α) (a : α) : m Bool := MonadChannel.trySend c a
-/-- The task finishes once the value has been handed over, or the channel is closed. -/
-def send (c : CloseableChannel m α) (a : α) :
-    m (Conc.Task m (Except Std.CloseableChannel.Error Unit)) := MonadChannel.send c a
-/-- Throws if the channel is already closed. -/
-def close (c : CloseableChannel m α) : m Unit := MonadChannel.close c
-def isClosed (c : CloseableChannel m α) : m Bool := MonadChannel.isClosed c
-def tryRecv (c : CloseableChannel m α) : m (Option α) := MonadChannel.tryRecv c
-/-- The task finishes with `none` once the channel is closed and drained. -/
-def recv (c : CloseableChannel m α) : m (Conc.Task m (Option α)) := MonadChannel.recv c
+def atomicallyRead (x : SharedMutex m α) (k : ReaderT α m β) : m β := do
+  MonadConc.readLock x.mutex
+  try k (← x.ref.get) finally MonadConc.unlockRead x.mutex
 
-/-- The blocking view of a channel. -/
-structure Sync (m : Type → Type) [MonadConc m] [MonadChannel m] (α : Type) where
-  channel : CloseableChannel m α
+def tryAtomicallyRead (x : SharedMutex m α) (k : ReaderT α m β) : m (Option β) := do
+  if ← MonadConc.tryReadLock x.mutex then
+    try some <$> k (← x.ref.get) finally MonadConc.unlockRead x.mutex
+  else return none
+end SharedMutex
 
-def sync (c : CloseableChannel m α) : Sync m α := ⟨c⟩
+/-- A lock that a thread may take again while it holds it. -/
+structure RecursiveMutex (m : Type → Type) [MonadConc m] (α : Type) where
+  private mk ::
+  private ref : Ref m α
+  mutex : MonadConc.BaseRecursiveMutex m
 
-/-- Throws if the channel is closed. -/
-def Sync.send (c : Sync m α) (a : α) : m Unit := do
-  if let .error e ← wait (← c.channel.send a) then throw (.userError (toString e))
-def Sync.recv (c : Sync m α) : m (Option α) := do wait (← c.channel.recv)
-end CloseableChannel
+namespace RecursiveMutex
+def new (a : α) : m (RecursiveMutex m α) :=
+  return { ref := ← MonadConc.mkGuardedRef a, mutex := ← MonadConc.newBaseRecursiveMutex }
+
+def atomically (x : RecursiveMutex m α) (k : AtomicT α m β) : m β := do
+  MonadConc.lockRecursive x.mutex
+  try k x.ref finally MonadConc.unlockRecursive x.mutex
+
+def tryAtomically (x : RecursiveMutex m α) (k : AtomicT α m β) : m (Option β) := do
+  if ← MonadConc.tryLockRecursive x.mutex then
+    try some <$> k x.ref finally MonadConc.unlockRecursive x.mutex
+  else return none
+end RecursiveMutex
+
+/-! ## Combinators of `Std.Async`
+
+They work in every monad here. In `IO` the caller blocks, in `Async` it does not. -/
+
+/-- Run both at the same time. If one fails, the other goes on. -/
+def concurrently (x : m α) (y : m β) (prio := Task.Priority.default) : m (α × β) := do
+  let a ← asTask x prio
+  let b ← asTask y prio
+  return (← waitOk a, ← waitOk b)
+
+def concurrentlyAll (xs : Array (m α)) (prio := Task.Priority.default) : m (Array α) := do
+  (← xs.mapM (asTask · prio)).mapM waitOk
+
+/-- The outcome of whichever ends first. The others go on. -/
+def raceAll (xs : Array (m α)) (prio := Task.Priority.default) : m α := do
+  let p : Promise m (Except IO.Error α) ← Promise.new
+  for x in xs do chainTask (← asTask x prio) p.resolve
+  MonadExcept.ofExcept (← wait p.result!)
+
+def race (x y : m α) (prio := Task.Priority.default) : m α := raceAll #[x, y] prio
+
+def background (x : m α) (prio := Task.Priority.default) : m Unit := discard (asTask x prio)
+
 end Conc

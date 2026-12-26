@@ -1,5 +1,5 @@
 import Std.Net.Addr
-import IOSim.Classes
+import IOSim.Select
 
 /-!
 # Sockets, abstracted over the monad
@@ -21,6 +21,7 @@ class MonadNet (m : Type → Type) [MonadConc m] where
   serverListen : TcpServer → UInt32 → m Unit
   serverAcceptTask : TcpServer → m (MonadConc.Task m (Except IO.Error TcpClient))
   serverTryAccept : TcpServer → m (Option TcpClient)
+  serverAcceptSelector : TcpServer → Conc.Selector m TcpClient
   serverClose : TcpServer → m Unit
   serverSockName : TcpServer → m SocketAddress
   clientMk : m TcpClient
@@ -28,6 +29,7 @@ class MonadNet (m : Type → Type) [MonadConc m] where
   clientConnectTask : TcpClient → SocketAddress → m (MonadConc.Task m (Except IO.Error Unit))
   clientSendTask : TcpClient → ByteArray → m (MonadConc.Task m (Except IO.Error Unit))
   clientRecvTask : TcpClient → UInt64 → m (MonadConc.Task m (Except IO.Error (Option ByteArray)))
+  clientRecvSelector : TcpClient → UInt64 → Conc.Selector m (Option ByteArray)
   clientShutdownTask : TcpClient → m (MonadConc.Task m (Except IO.Error Unit))
   clientClose : TcpClient → m Unit
   clientSockName : TcpClient → m SocketAddress
@@ -39,21 +41,14 @@ class MonadNet (m : Type → Type) [MonadConc m] where
     m (MonadConc.Task m (Except IO.Error Unit))
   udpRecvTask : UdpSocket → UInt64 →
     m (MonadConc.Task m (Except IO.Error (ByteArray × Option SocketAddress)))
+  udpRecvSelector : UdpSocket → UInt64 → Conc.Selector m (ByteArray × Option SocketAddress)
   udpSockName : UdpSocket → m SocketAddress
   udpPeerName : UdpSocket → m SocketAddress
+  getAddrInfoTask : (host service : String) → Option AddressFamily →
+    m (MonadConc.Task m (Except IO.Error (Array IPAddr)))
 
 namespace Conc
 variable {m : Type → Type} [MonadConc m]
-
-/-- The result of a task that may fail, or `none` if it takes longer than `ms`. The task goes on
-regardless. -/
-def waitTimeout (t : Conc.Task m (Except IO.Error α)) (ms : UInt32) : m (Option α) := do
-  let timer ← asTask (prio := .dedicated) (sleep ms : m Unit)
-  -- A finished task wins over a finished timer.
-  match ← waitAny [some <$> t, (fun _ => none) <$> timer] with
-  | some (.ok a) => return some a
-  | some (.error e) => throw e
-  | none => return none
 
 variable [MonadNet m]
 
@@ -70,6 +65,7 @@ def acceptTask (s : Server m) : m (Conc.Task m (Except IO.Error (Client m))) :=
   MonadNet.serverAcceptTask s
 def accept (s : Server m) : m (Client m) := do waitOk (← s.acceptTask)
 def tryAccept (s : Server m) : m (Option (Client m)) := MonadNet.serverTryAccept s
+def acceptSelector (s : Server m) : Selector m (Client m) := MonadNet.serverAcceptSelector s
 def close (s : Server m) : m Unit := MonadNet.serverClose s
 def getSockName (s : Server m) : m SocketAddress := MonadNet.serverSockName s
 end Server
@@ -88,6 +84,8 @@ def recvTask (s : Client m) (size : UInt64) :
     m (Conc.Task m (Except IO.Error (Option ByteArray))) := MonadNet.clientRecvTask s size
 /-- Some of the available data, or `none` at the end of the stream. -/
 def recv? (s : Client m) (size : UInt64) : m (Option ByteArray) := do waitOk (← s.recvTask size)
+def recvSelector (s : Client m) (size : UInt64) : Selector m (Option ByteArray) :=
+  MonadNet.clientRecvSelector s size
 def shutdownTask (s : Client m) : m (Conc.Task m (Except IO.Error Unit)) :=
   MonadNet.clientShutdownTask s
 /-- Send no more, which the peer sees as the end of the stream. -/
@@ -115,8 +113,15 @@ def recvTask (s : Socket m) (size : UInt64) :
   MonadNet.udpRecvTask s size
 def recv (s : Socket m) (size : UInt64) : m (ByteArray × Option SocketAddress) := do
   waitOk (← s.recvTask size)
+def recvSelector (s : Socket m) (size : UInt64) :
+    Selector m (ByteArray × Option SocketAddress) := MonadNet.udpRecvSelector s size
 def getSockName (s : Socket m) : m SocketAddress := MonadNet.udpSockName s
 def getPeerName (s : Socket m) : m SocketAddress := MonadNet.udpPeerName s
 end Socket
 end UDP
+
+/-- Look up the addresses of a host. -/
+def DNS.getAddrInfo (host service : String) (family : Option AddressFamily := none) :
+    m (Array IPAddr) := do
+  waitOk (← MonadNet.getAddrInfoTask host service family)
 end Conc

@@ -23,6 +23,10 @@ inductive Cell where
   | mutex (owner : Option Nat)
   /-- The threads that are waiting, oldest first. -/
   | condvar (waiters : List Nat)
+  /-- A lock for one writer or several readers. -/
+  | shared (writer : Option Nat) (readers : List Nat)
+  /-- The owner and how often it holds the lock. -/
+  | recursive (owner : Option (Nat × Nat))
   /-- The result of a thread or a promise. -/
   | task (value : Option Any) (canceled : Bool)
 

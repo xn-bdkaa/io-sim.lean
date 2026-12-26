@@ -1,4 +1,5 @@
 import IOSim.Core
+import IOSim.Disk
 
 /-!
 # The scheduler
@@ -28,6 +29,17 @@ structure Config where
   /-- Seed for `rand` and for the network. -/
   seed : Nat := 0
   network : Network := {}
+  /-- What `getAddrInfo` knows. -/
+  dns : List (String × Array Std.Net.IPAddr) := [("localhost", #[.v4 (.ofParts 127 0 0 1)])]
+  /-- The lines of the standard input. -/
+  stdin : List String := []
+  /-- The environment variables. -/
+  env : List (String × String) := []
+  /-- What happens when a program is run, which takes no time. -/
+  runProcess : IO.Process.SpawnArgs → Except IO.Error IO.Process.Output :=
+    fun args => .error (Errno.noSuchFile args.cmd)
+  /-- The wall clock at the start, in milliseconds since 1970. -/
+  startTime : Nat := 1767225600000
   /-- A Lean process does not exit before all its tasks have finished. If `true`, simulate this:
   keep running after the main thread has returned. -/
   awaitTasks : Bool := false
@@ -37,6 +49,7 @@ inductive EventKind where
   | op (op : Op)
   | blocked (op : Op)
   | println (s : String)
+  | eprintln (s : String)
   | spawn (thread : Nat)
   | sleep (ms : Nat)
   | wake
@@ -62,6 +75,7 @@ instance : ToString EventKind where
     | .op o => toString o
     | .blocked o => s!"blocked: {o}"
     | .println s => s!"println {s.quote}"
+    | .eprintln s => s!"eprintln {s.quote}"
     | .spawn t => s!"start {threadName t}"
     | .sleep ms => s!"sleep {ms}ms"
     | .wake => "wake"
@@ -76,6 +90,8 @@ inductive Outcome (α : Type) where
   | ok (a : α)
   /-- The main thread ended with an exception. -/
   | error (e : IO.Error)
+  /-- `Process.exit` was called, not on a `Host`. -/
+  | exited (code : UInt8)
   /-- No thread can ever run again; lists those that have not finished. -/
   | deadlock (threads : List Nat)
   /-- The program did something that is undefined behaviour in reality. -/
@@ -87,6 +103,7 @@ instance [ToString α] : ToString (Outcome α) where
   toString
     | .ok a => s!"ok {a}"
     | .error e => s!"error: {e}"
+    | .exited code => s!"exited with code {code}"
     | .deadlock ts => s!"deadlock, stuck: {", ".intercalate (ts.map threadName)}"
     | .misuse t msg => s!"misuse by {threadName t}: {msg}"
     | .outOfSteps => "out of steps"
@@ -114,6 +131,12 @@ def SimResult.value? (r : SimResult α) : Option α :=
 def SimResult.stdout (r : SimResult α) : List String :=
   r.trace.filterMap fun e => match e.kind with
     | .println s => some s
+    | _ => none
+
+/-- The lines printed to the standard error. -/
+def SimResult.stderr (r : SimResult α) : List String :=
+  r.trace.filterMap fun e => match e.kind with
+    | .eprintln s => some s
     | _ => none
 
 def SimResult.pretty [ToString α] (r : SimResult α) : String :=
@@ -156,6 +179,9 @@ structure State where
   gen : StdGen
   net : Net
   disks : Array Disk := #[{}]
+  env : Environment
+  /-- Threads that are blocked, or wait for a task, longest first. -/
+  waiting : Array Nat := #[]
   mainResult : Option Any := none
   /-- Latest first, as is `deviations`. -/
   trace : List Event := []
@@ -173,6 +199,9 @@ namespace State
 def init (x : ∀ σ, IOSim σ α) (config : Config) : State :=
   let (gen, netGen) := RandomGen.split (mkStdGen config.seed)
   { config, gen, net := { config := config.network, gen := netGen }
+    env := {
+      startTime := config.startTime, variables := config.env, stdin := config.stdin
+      runProcess := config.runProcess, dns := config.dns }
     threads := #[{ code := mainProg x, cell := 0, prio := .dedicated }] }
 
 def log (s : State) (thread : Nat) (kind : EventKind) : State :=
@@ -192,6 +221,7 @@ def result (α : Type) (s : State) (o : Outcome Any) : SimResult α where
       | some a => .ok a
       | none => .outOfSteps
     | .error e => .error e
+    | .exited code => .exited code
     | .deadlock ts => .deadlock ts
     | .misuse t msg => .misuse t msg
     | .outOfSteps => .outOfSteps
@@ -217,10 +247,19 @@ def finishedTask? (s : State) (cell : Nat) : Option (Any × Bool) :=
   | some (.task (some v) canceled) => some (v, canceled)
   | _ => none
 
+/-- Let a thread wait. -/
+def suspend (s : State) (t : Nat) (status : Status) : State :=
+  { s.modify t ({ · with status }) with waiting := s.waiting.push t }
+
 /-- Wake the threads that these cells may unblock. -/
 def notify (s : State) (written : List Nat) : State :=
   if written.isEmpty then s else
-  (List.range s.threads.size).foldl (init := s) fun s t =>
+  let concerned t := match s.threads[t]?.map Thread.status with
+    | some (.blocked on _) => on.any written.contains
+    | some (.after cell) => written.contains cell
+    | _ => false
+  let (now, waiting) := s.waiting.partition concerned
+  now.foldl (init := { s with waiting }) fun s t =>
     match s.threads[t]? with
     | none => s
     | some th => match th.status with
@@ -255,9 +294,9 @@ def assignWorker? (s : State) : Option State := do
 
 /-- Perform an action on the network or a disk, and wake the threads that waited for it. -/
 def onWorld (s : State) (host : Nat) (act : StateM World α) : α × State :=
-  let (a, w) := act { now := s.time, host, net := s.net, disks := s.disks, heap := s.heap }
+  let (a, w) := act { now := s.time, host, net := s.net, disks := s.disks, env := s.env, heap := s.heap }
   let events := w.log.map fun msg => { time := s.time, thread := none, kind := .network msg : Event }
-  (a, { s with net := w.net, disks := w.disks, heap := w.heap, trace := events ++ s.trace }.notify w.written)
+  (a, { s with net := w.net, disks := w.disks, env := w.env, heap := w.heap, trace := events ++ s.trace }.notify w.written)
 
 /-- End all threads of a host. -/
 def killThreads (s : State) (host : Nat) : State :=
@@ -268,6 +307,7 @@ def killThreads (s : State) (host : Nat) : State :=
     current := s.current.filter alive
     runq := s.runq.filter alive
     pool := s.pool.filter alive
+    waiting := s.waiting.filter alive
     timers := s.timers.filter (alive ·.2) }
 
 def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
@@ -298,8 +338,7 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
       let s := (({ s with heap }.goto t next).log t (.op op)).notify written
       .more (if visible then { s with current := none, runq := s.runq ++ [t] } else s)
     | .block on lendsWorker =>
-      let s := (s.log t (.blocked op)).modify t ({ · with status := .blocked on lendsWorker })
-      .more { s with current := none }
+      .more { (s.log t (.blocked op)).suspend t (.blocked on lendsWorker) with current := none }
     | .misuse msg => .halt (.misuse t msg) (s.log t (.op op))
   | .spawn prio child k =>
     let (c, cell) := (s.threads.size, s.heap.size)
@@ -312,11 +351,11 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
     match child with
     | .after dep k => match s.finishedTask? dep with
       | some (v, _) => .more ((s.goto c (k v)).start c)
-      | none => .more (s.modify c ({ · with status := .after dep }))
+      | none => .more (s.suspend c (.after dep))
     | _ => .more (s.start c)
   | .after dep k => match s.finishedTask? dep with
     | some (v, _) => .more (s.goto t (k v))
-    | none => .more { s.modify t ({ · with status := .after dep }) with current := none }
+    | none => .more { s.suspend t (.after dep) with current := none }
   | .sleep ms k =>
     let time := s.time + ms * 1000000
     let (before, after) := s.timers.span (·.1 ≤ time)
@@ -345,7 +384,13 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
     -- The thread may itself be on this host, and end here.
     let s := s.killThreads host
     .more { s with runq := s.runq ++ s.current.toList, current := none }
-  | .println msg k => .more ((s.goto t (k ())).log t (.println msg))
+  | .print error msg k =>
+    .more ((s.goto t (k ())).log t (if error then .eprintln msg else .println msg))
+  | .exit code =>
+    let s := s.log t (.op { name := s!"exit with code {code}" })
+    if th.host == 0 then .halt (.exited code) s else
+    let s := (s.onWorld th.host (do Net.endProcess th.host; Disk.endProcess)).2
+    .more (s.killThreads th.host)
 
 /-- Run the thread at queue position `i`. -/
 def pick (s : State) (i : Nat) : State :=

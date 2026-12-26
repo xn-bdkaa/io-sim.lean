@@ -62,6 +62,72 @@ def fileCases (dir : System.FilePath) : m (List String) := do
   let big : Handle m ← Handle.mk b .write
   big.write (.mk (.replicate 100000 7))
   show_ "big writes are not buffered" (return toString (!(← FS.readBinFile b).isEmpty))
+  let h : Handle m ← Handle.mk b .write
+  h.putStr "one\ntwo\r\nthree"; h.flush
+  show_ "lines" (return toString (← FS.lines b))
+  let h : Handle m ← Handle.mk b .readWrite
+  show_ "getLine" (return (← h.getLine).quote)
+  h.rewind
+  show_ "rewind, readToEnd" (return (← h.readToEnd).quote)
+  show_ "  getLine at the end" (return (← h.getLine).quote)
+  h.rewind
+  let _ ← h.read 5
+  do_ "truncate" h.truncate
+  h.flush
+  show_ "  read" (return (← FS.readFile b).quote)
+  let h2 : Handle m ← Handle.mk b .read
+  do_ "lock" h.lock
+  show_ "  tryLock" (return toString (← h2.tryLock))
+  show_ "  tryLock shared" (return toString (← h2.tryLock false))
+  h.unlock
+  show_ "  tryLock, unlocked" (return toString (← h2.tryLock false))
+  show_ "  both shared" (return toString (← h.tryLock false))
+  h.unlock; h2.unlock
+  let names (d : System.FilePath) : m String := do
+    return toString ((← FS.readDir d).map (·.fileName) |>.qsort (· < ·))
+  let d := dir / "d"
+  do_ "mkdir, missing parent" (FS.createDir (d / "x"))
+  do_ "mkdir" (FS.createDir d)
+  do_ "mkdir, existing" (FS.createDir d)
+  do_ "mkdir, over a file" (FS.createDir a)
+  do_ "createDirAll" (FS.createDirAll (d / "p" / "q"))
+  do_ "createDirAll, existing" (FS.createDirAll (d / "p"))
+  show_ "read a directory" (FS.readFile d)
+  do_ "write a directory" (FS.writeFile d "x")
+  show_ "read below a file" (FS.readFile (a / "x"))
+  do_ "write below a file" (FS.writeFile (a / "x") "x")
+  do_ "write below nothing" (FS.writeFile (dir / "no" / "x") "x")
+  show_ "list" (names dir)
+  show_ "list, missing" (names (dir / "no"))
+  show_ "list, file" (names a)
+  do_ "rmdir, not empty" (FS.removeDir d)
+  do_ "rmdir, missing" (FS.removeDir (dir / "no"))
+  do_ "rmdir, file" (FS.removeDir a)
+  do_ "remove a directory as a file" (FS.removeFile d)
+  do_ "rename a directory" (FS.rename d (dir / "e"))
+  show_ "  below it" (return toString (← FS.isDir (dir / "e" / "p" / "q")))
+  do_ "rename a file over a directory" (FS.rename a (dir / "e"))
+  do_ "rename a directory over a file" (FS.rename (dir / "e") a)
+  FS.createDir d
+  do_ "rename a directory over a full one" (FS.rename d (dir / "e"))
+  do_ "rename a directory over an empty one" (FS.rename (dir / "e") d)
+  do_ "rename into itself" (FS.rename d (d / "z"))
+  do_ "rename to nowhere" (FS.rename a (dir / "no" / "a"))
+  do_ "renameIfNew, existing" (FS.renameIfNew a b)
+  do_ "renameIfNew" (FS.renameIfNew a (dir / "c"))
+  do_ "link" (FS.hardLink b (dir / "l"))
+  do_ "link, existing" (FS.hardLink b (dir / "l"))
+  do_ "link, missing" (FS.hardLink a (dir / "l2"))
+  do_ "link, directory" (FS.hardLink d (dir / "l2"))
+  FS.writeFile b "shared"
+  show_ "  read through the link" (FS.readFile (dir / "l"))
+  show_ "metadata" (do
+    let i ← FS.metadata b
+    return s!"{i.byteSize} bytes, {i.numLinks} links, {repr i.type}")
+  show_ "metadata, missing" (do discard (FS.metadata (dir / "no")); return "ok")
+  do_ "removeDirAll" (FS.removeDirAll d)
+  do_ "removeDirAll, missing" (FS.removeDirAll d)
+  FS.writeFile a "again"
   do_ "sync file" (FS.syncPath a)
   do_ "sync directory" (FS.syncPath dir)
   return (← out.get).reverse
@@ -277,12 +343,66 @@ def failsWith (s : String) (r : SimResult α) : Bool :=
   h.start do println "a"; h.kill; println "b"
   sleep 10).stdout == ["a"]
 
+/-! ## Signals, clocks, and disks that are full -/
+
+/-- A server that saves its state when asked to stop. -/
+def graceful (σ : Type) : IOSim σ Unit := do
+  let stop ← Signal.Waiter.mk (m := IOSim σ) .sigterm false
+  FS.writeFile "state" "running"
+  let n ← stop.wait
+  FS.writeFile "state" s!"stopped by {n}"
+  Process.exit 0
+
+def afterSignal (s : Std.Async.Signal) : IOSim σ (Option String) := do
+  let h : Host σ ← Host.new (ip 1)
+  h.start (graceful σ)
+  sleep 10
+  h.signal s
+  sleep 10
+  let found : Promise (IOSim σ) (Option String) ← Promise.new
+  h.start do found.resolve (← load _)
+  wait found.result!
+
+#guard yields (some "stopped by 15") (runSim fun _ => afterSignal .sigterm)
+-- Its default action ends the process, for which `start` is no longer an error.
+#guard yields (some "running") (runSim fun _ => afterSignal .sigint)
+-- This one is ignored by default.
+#guard failsWith "a process is already running" (runSim fun _ => afterSignal .sigwinch)
+
+/-- How much time passes on the wall clock of a host while it is set back by an hour. -/
+def clockJump : IOSim σ Int := do
+  let h : Host σ ← Host.new (ip 1)
+  let result : Promise (IOSim σ) Int ← Promise.new
+  h.start do
+    let t ← getTimestamp
+    sleep 1000
+    result.resolve ((← getTimestamp).toMillisecondsSinceUnixEpoch.val - t.toMillisecondsSinceUnixEpoch.val)
+  sleep 500
+  h.setClock (-3600000)
+  wait result.result!
+
+#guard yields (1000 - 3600000) (runSim fun _ => clockJump)
+
+/-- Overwriting a file on a full disk loses the old contents too; with a new file they stay. -/
+def saveOnFullDisk (how : Method) : IOSim σ (Option String) := do
+  let h : Host σ ← Host.new (ip 1)
+  let found : Promise (IOSim σ) (Option String) ← Promise.new
+  h.start do
+    save _ how "1111"
+    h.setDiskFull true
+    try save _ how "2222" catch _ => pure ()
+    found.resolve (← load _)
+  wait found.result!
+
+#guard yields (some "") (runSim fun _ => saveOnFullDisk .overwrite)
+#guard yields (some "1111") (runSim fun _ => saveOnFullDisk .syncAll)
+
 /-! ## `IO` -/
 
 /-- Compare the simulator with reality. -/
 def main : IO Bool := IO.FS.withTempDir fun dir => do
   let real ← fileCases IO dir
-  let some sim := (runSim fun _ => fileCases _ dir).value?
+  let some sim := (runSim fun _ => do FS.createDirAll dir; fileCases _ dir).value?
     | IO.println "FAIL fileCases: did not finish in the simulator"; return false
   for (r, s) in real.zip sim do
     if r != s then IO.println s!"  in IO:         {r}\n  in simulation: {s}"

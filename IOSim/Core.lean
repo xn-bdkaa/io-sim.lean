@@ -57,8 +57,11 @@ inductive Prog where
   | sleep (ms : Nat) (k : Unit → Prog)
   | now (k : Nat → Prog)
   | rand (lo hi : Nat) (k : Nat → Prog)
-  | println (s : String) (k : Unit → Prog)
-  /-- An action on the simulated network or disk. -/
+  /-- Print a line to the standard output or error. -/
+  | print (error : Bool) (s : String) (k : Unit → Prog)
+  /-- End the process. -/
+  | exit (code : UInt8)
+  /-- An action on the simulated network, disk, or system. -/
   | world (name : String) (act : World → Prog × World)
   /-- Start a process on a host that has none, after `act`. -/
   | startHost (host : Nat) (act : World → World) (child k : Prog)
@@ -79,6 +82,14 @@ structure BaseMutex (σ : Type) where
   private id : Nat
 
 structure Condvar (σ : Type) where
+  private mk ::
+  private id : Nat
+
+structure BaseSharedMutex (σ : Type) where
+  private mk ::
+  private id : Nat
+
+structure BaseRecursiveMutex (σ : Type) where
   private mk ::
   private id : Nat
 
@@ -166,6 +177,59 @@ private def lockOp (try_ : Bool) (x : BaseMutex σ) : IOSim σ Bool :=
       else .block [x.id]
     | _ => invalid
 
+private def writeLockOp (try_ : Bool) (x : BaseSharedMutex σ) : IOSim σ Bool :=
+  atomic (if try_ then "tryWrite" else "write lock") x.id fun self h => match h[x.id]? with
+    | some (.shared none []) => .done (h.setIfInBounds x.id (.shared self.thread [])) true [x.id]
+    | some (.shared writer readers) =>
+      if writer == some self.thread || readers.contains self.thread then
+        .misuse s!"locking shared mutex #{x.id}, already held by this thread"
+      else if try_ then .done h false
+      else .block [x.id]
+    | _ => invalid
+
+private def readLockOp (try_ : Bool) (x : BaseSharedMutex σ) : IOSim σ Bool :=
+  atomic (if try_ then "tryRead" else "read lock") x.id fun self h => match h[x.id]? with
+    | some (.shared writer readers) =>
+      if writer == some self.thread || readers.contains self.thread then
+        .misuse s!"locking shared mutex #{x.id}, already held by this thread"
+      else if writer.isNone then
+        .done (h.setIfInBounds x.id (.shared none (self.thread :: readers))) true
+      else if try_ then .done h false
+      else .block [x.id]
+    | _ => invalid
+
+private def unlockShared (write : Bool) (x : BaseSharedMutex σ) : IOSim σ Unit :=
+  atomic (if write then "unlockWrite" else "unlockRead") x.id fun self h => match h[x.id]? with
+    | some (.shared writer readers) =>
+      if write && writer == some self.thread then
+        .done (h.setIfInBounds x.id (.shared none [])) () [x.id]
+      else if !write && readers.contains self.thread then
+        .done (h.setIfInBounds x.id (.shared none (readers.erase self.thread))) () [x.id]
+      else .misuse s!"unlocking shared mutex #{x.id}, not held by this thread"
+    | _ => invalid
+
+private def lockRecursiveOp (try_ : Bool) (x : BaseRecursiveMutex σ) : IOSim σ Bool :=
+  atomic (if try_ then "tryLock recursive" else "lock recursive") x.id fun self h =>
+    match h[x.id]? with
+    | some (.recursive none) =>
+      .done (h.setIfInBounds x.id (.recursive (some (self.thread, 1)))) true [x.id]
+    | some (.recursive (some (owner, n))) =>
+      if owner == self.thread then
+        .done (h.setIfInBounds x.id (.recursive (some (owner, n + 1)))) true (visible := false)
+      else if try_ then .done h false
+      else .block [x.id]
+    | _ => invalid
+
+private def unlockRecursive (x : BaseRecursiveMutex σ) : IOSim σ Unit :=
+  atomic "unlock recursive" x.id fun self h => match h[x.id]? with
+    | some (.recursive (some (owner, n))) =>
+      if owner != self.thread then .misuse s!"unlocking recursive mutex #{x.id}, not held by this thread"
+      else if n == 1 then .done (h.setIfInBounds x.id (.recursive none)) () [x.id]
+      else .done (h.setIfInBounds x.id (.recursive (some (owner, n - 1)))) () (visible := false)
+    | some (.recursive none) =>
+      .misuse s!"unlocking recursive mutex #{x.id}, not held by this thread"
+    | _ => invalid
+
 private def release (x : BaseMutex σ) (what : String) (self : Self) (h : Heap)
     (k : Heap → ActResult α) : ActResult α :=
   match h[x.id]? with
@@ -230,6 +294,11 @@ def Internal.netTask (cell : Nat) (wrap : α → β) : Task σ (Except IO.Error 
 def Internal.startHost (host : Nat) (act : World → World) (x : IOSim σ Unit) : IOSim σ Unit :=
   ⟨fun k => .startHost host act (x.run fun a => .finish (.mk a)) (k ())⟩
 
+/-- Print to the standard error. -/
+def Internal.printError (s : String) : IOSim σ Unit := ⟨.print true s⟩
+
+def Internal.exit (code : UInt8) : IOSim σ α := ⟨fun _ => .exit code⟩
+
 def Internal.stopHost (host : Nat) (name : String) (act : World → World) : IOSim σ Unit :=
   ⟨fun k => .stopHost host name act (k ())⟩
 
@@ -253,6 +322,19 @@ instance : MonadConc (IOSim σ) where
   waitCondvar := waitCondvar
   notifyOne c := notify "notifyOne" c (·.drop 1)
   notifyAll c := notify "notifyAll" c fun _ => []
+  BaseSharedMutex := BaseSharedMutex σ
+  newBaseSharedMutex := alloc "new shared mutex" (.shared none []) .mk
+  writeLock x := discard (writeLockOp false x)
+  tryWriteLock := writeLockOp true
+  unlockWrite := unlockShared true
+  readLock x := discard (readLockOp false x)
+  tryReadLock := readLockOp true
+  unlockRead := unlockShared false
+  BaseRecursiveMutex := BaseRecursiveMutex σ
+  newBaseRecursiveMutex := alloc "new recursive mutex" (.recursive none) .mk
+  lockRecursive x := discard (lockRecursiveOp false x)
+  tryLockRecursive := lockRecursiveOp true
+  unlockRecursive := unlockRecursive
   Task := Task σ
   pureTask := .pure
   asTask act prio := spawn prio (capture act fun r => .finish (.mk r))
@@ -283,8 +365,12 @@ instance : MonadConc (IOSim σ) where
   promiseResult? {α} p := .cell p.id fun x => some (x.get α)
   promiseResult! {α} p := .cell p.id (·.get α)
   sleep ms := ⟨.sleep ms.toNat⟩
+  sleepTask ms := do
+    let t : Task σ (Except IO.Error Unit) :=
+      netTask (← worldOp s!"timer {ms}ms" (Net.startTimer ms.toNat)) id
+    return (fun _ => ()) <$> t
   monoNanosNow := ⟨.now⟩
   rand lo hi := ⟨.rand lo hi⟩
-  println s := ⟨.println s⟩
+  println s := ⟨.print false s⟩
 
 end IOSim

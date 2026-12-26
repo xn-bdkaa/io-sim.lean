@@ -38,6 +38,34 @@ Simulations are pure, so they can be tests that run at build time: `#guard explo
 `explore` tries all schedules with few deviations from round robin. `fuzz` tries random ones, each with
 its own seed for `rand` and the network; replay a counterexample with its `seed` and `schedule`.
 
+## Async
+
+`Async m` is the `Std.Async.Async` of this library, and it is itself a `MonadConc`: a program over
+`[MonadConc m]` runs in `Async IO` as it is. There, waiting for tasks, timers and sockets does not block a
+thread. A hundred programs that sleep for 10 ms take 500 ms on two workers in `IO`, and 10 ms in `Async IO`;
+the simulator predicts both.
+
+```lean
+import IOSim
+open Conc IOSim
+
+def firstOf (m : Type → Type) [MonadConc m] [MonadChannel m] : m String := do
+  let c : CloseableChannel m Nat ← CloseableChannel.new
+  background do sleep 20; c.sync.send 7
+  Selectable.one #[
+    .case c.recvSelector fun n => pure s!"received {n}",
+    .case (.sleep 50) fun _ => pure "timeout"]
+
+#eval firstOf IO
+#eval (firstOf (Async IO)).block
+#eval toString (runSim fun _ => firstOf _).outcome
+#eval toString (runSim fun _ => (firstOf (Async _)).block).outcome
+```
+
+`concurrently`, `race`, `Selectable.one` and so on work in every monad. `ContextT m` adds a
+`CancellationContext`; `ContextT (Async m)` is what `Std` calls `ContextAsync`. As in `Std`, do not wait
+while holding a lock in `Async`: the rest may run on another thread. A simulation reports that.
+
 ## Network
 
 `[MonadNet m]` has the TCP and UDP sockets of `Std.Async`. Functions that return `Async α` there wait
@@ -72,8 +100,8 @@ Simulated hosts are IP addresses; bind sockets, clients too, to different ones t
 
 ## Files
 
-`[MonadFS m]` has `readFile`, `writeFile`, `rename`, `removeFile`, `pathExists` and `Handle` from
-`IO.FS`, in the namespace `Conc.FS`, plus `syncPath`. **Lean has no `fsync`**: `Handle.flush` passes data
+`[MonadFS m]` has files, directories, links, locks and `Handle` from `IO.FS`, in the namespace
+`Conc.FS`, plus `syncPath`. **Lean has no `fsync`**: `Handle.flush` passes data
 to the operating system, which protects it from the end of the process but not from a power failure. In
 `IO`, `syncPath` therefore runs the `sync` program of coreutils, on a file or a directory.
 
@@ -105,6 +133,7 @@ def crashTest (σ : Type) : IOSim σ (Option String) := do
 #eval IO.println (fuzz crashTest (·.value?.any (· != some ""))).pretty   -- finds an empty file
 ```
 
+`h.signal .sigterm` sends a signal, `h.setClock` changes the wall clock, `h.setDiskFull` makes writes fail.
 `kill` closes the sockets of the process as the operating system would; after `powerOff` peers notice
 only by timeouts, or by a reset once the machine is back. A process should share no references with its
 earlier self, because those survive a crash.
@@ -120,6 +149,12 @@ It also checks that classic mistakes are noticed. Some need rare coincidences, w
 `lake exe raftfuzz [runs] [batch]` is for: forgetting one's vote after a restart shows in about one of 10000
 runs, at some milliseconds each. The seed it prints then reproduces the failure in a single run.
 
+## The rest of the system
+
+`[MonadSystem m]` has the standard input and error, environment variables, the wall clock, random bytes,
+signals, `Process.exit` and `Process.output`. In a simulation, `Config` says what is typed in, which
+variables exist, and what running a program gives.
+
 ## Porting a program
 
 | `IO` | `MonadConc m` |
@@ -130,17 +165,25 @@ runs, at some milliseconds each. The seed it prints then reproduces the failure 
 | `IO.cancel`, `IO.checkCanceled` | the same without `IO.` |
 | `IO.Promise α` | `Promise m α` |
 | `Std.BaseMutex`, `Condvar`, `Mutex α`, `AtomicT α n` | `BaseMutex m`, `Condvar m`, `Mutex m α`, `AtomicT α m` |
-| `Std.CloseableChannel α`, `ch.sync` | `CloseableChannel m α`, `ch.sync` |
-| `Std.Semaphore`, `Std.CancellationToken` | `Semaphore m`, `CancellationToken m` |
+| `Std.SharedMutex α`, `RecursiveMutex α` | `SharedMutex m α`, `RecursiveMutex m α` |
+| `Std.CloseableChannel α`, `Channel α`, `ch.sync` | `CloseableChannel m α`, `Channel m α`, the same |
+| `Std.Semaphore`, `Barrier`, `Notify`, `Broadcast α` | `Semaphore m`, `Barrier m`, `Notify m`, `Broadcast m α` |
+| `Std.CancellationToken`, `CancellationContext` | `CancellationToken m`, `CancellationContext m` |
+| `Std.Async.Async α`, `ContextAsync α` | `Async m α`, `ContextT (Async m) α` |
+| `Std.Async.Selector α`, `Selectable.one`, `Interval` | `Selector m α`, the same, `Interval m` |
+| `Std.Async.TCP`, `UDP`, `DNS.getAddrInfo`, `Signal.Waiter` | `TCP.Socket`, `UDP.Socket`, the same, `Signal.Waiter m` |
+| `IO.FS.*`, `IO.Process.output`, `exit`, `IO.getEnv` | `FS.*`, `Process.output`, `exit`, `getEnv` |
 | `IO.sleep`, `monoMsNow`, `monoNanosNow`, `rand`, `println` | the same without `IO.` |
 
 Code written directly in `IO` has to be generalised first; it cannot be simulated as it is.
 
 ## Limits
 
-- Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`, `Std.Async`
-  (selectors, signals, DNS, and its monads; sockets have their own interface), `Std.Channel`, `Broadcast`, `Barrier`, `Notify`, `SharedMutex`,
-  `RecursiveMutex`, processes.
+- Not covered: pure tasks (`Task.spawn`, `Task.get`), `(sync := true)`, `getTaskState`; the `Sleep` timer
+  that can be reset, `Watchdog`, and errors other than `IO.Error` in `Async`; processes that run alongside
+  (`spawn`), `getNameInfo`, and information about users, processors and memory.
+- In `IO`, the primitives and `CloseableChannel` are those of Lean. `Async`, selectors, and the other
+  structures of `Std.Sync` are ports of the algorithms in `Std`.
 - Dropping the last reference to a task or promise has no effect in a simulation. In reality it
   cancels the task, or makes the promise's `result?` be `none`.
 - Condition variables never wake spuriously, and `notifyOne` wakes the thread that waited longest.
@@ -148,14 +191,18 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 - Network: links are symmetric and have unlimited bandwidth, there is no multicast or keep-alive,
   and unknown addresses refuse connections rather than being unreachable. `explore` varies
   the order of threads, not what the network does; use `fuzz` for that.
-- Files: there are no directories (every one exists), locks, or I/O errors. `syncPath` takes 1 to 10 ms;
-  other file operations take no time. Handles are not flushed when dropped, unlike in reality.
+- Files: there are no symbolic links, permissions, or errors other than a full disk. `syncPath` takes 1 to
+  10 ms; other file operations take no time. Handles are not flushed or unlocked when
+  dropped, unlike in reality.
 - `explore` does not recognise equivalent schedules, unlike Haskell's `IOSimPOR`.
 
 ## Layout
 
-`Classes`, `NetClasses` and `FSClasses` (the interface), `RealIO` (its `IO` instance), `Core` and `Instances` (its `IOSim` instance),
-`Sync` (algorithms of `Std.Sync` over the interface), `Network` (the model of
-TCP and UDP), `Disk` (that of files), `Run` (the scheduler), `Explore`.
+- The interface: `Classes`, `Select`, `ChannelClasses`, `NetClasses`, `FSClasses`, `SystemClasses`.
+- On top of it: `Async`, `Lifted` (the other classes for `Async`), `Sync` (`Std.Sync`).
+- `RealIO` and `StdBridge`: the `IO` instances.
+- The simulator: `Core` and `Instances` (the monad), `Network` and `Disk` (the models), `Run` (the
+  scheduler), `Explore`.
+
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.
 Tested with Lean 4.37.0-rc2 and a 4.38 development version, on Linux.

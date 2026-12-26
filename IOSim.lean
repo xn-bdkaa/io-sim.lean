@@ -1,9 +1,14 @@
 import IOSim.Classes
+import IOSim.Async
+import IOSim.Select
+import IOSim.ChannelClasses
 import IOSim.NetClasses
 import IOSim.FSClasses
+import IOSim.SystemClasses
+import IOSim.Lifted
+import IOSim.Sync
 import IOSim.RealIO
 import IOSim.Core
-import IOSim.Sync
 import IOSim.Instances
 import IOSim.Run
 import IOSim.Explore

@@ -1,4 +1,5 @@
 import Std.Net.Addr
+import Std.Async.Signal
 import IOSim.Heap
 import IOSim.DiskData
 
@@ -67,6 +68,8 @@ def connectionRefused : IO.Error := .noSuchThing none 111 "connection refused"
 def alreadyInProgress (msg : String := "connection already in progress") : IO.Error :=
   .otherError 114 msg
 def canceled : IO.Error := .otherError 125 "operation canceled"
+def unknownName : IO.Error := .otherError 3008 "unknown node or service"
+def promiseDropped : IO.Error := .userError "the promise linked to the Async Task was dropped"
 end Errno
 
 namespace Internal
@@ -102,6 +105,8 @@ structure Tcp where
   bound : Option SocketAddress := none
   -- Listener
   backlog : Option Nat := none
+  /-- Cells to be resolved once `accept` would not have to wait. -/
+  acceptWatchers : List Nat := []
   /-- Connections to be accepted. -/
   queue : List Nat := []
   /-- Cell. -/
@@ -121,6 +126,8 @@ structure Tcp where
   consumed : Nat := 0
   /-- Cell and maximal size. -/
   reader : Option (Nat × Nat) := none
+  /-- Cells to be resolved once `recv?` would not have to wait. -/
+  watchers : List Nat := []
   -- Sending
   /-- In flight, with the times of arrival. The first one holds up the others. -/
   wire : List (Nat × Segment) := []
@@ -151,6 +158,8 @@ structure Udp where
   inbox : List (ByteArray × SocketAddress) := []
   /-- Cell and maximal size. -/
   reader : Option (Nat × Nat) := none
+  /-- Cells to be resolved once `recv` would not have to wait. -/
+  watchers : List Nat := []
   deriving Inhabited
 
 inductive NetEvent where
@@ -161,12 +170,26 @@ inductive NetEvent where
   /-- The answer to a segment that nobody expected arrives at its sender. -/
   | rejected (tcp : Nat)
   | datagram (src dst : SocketAddress) (bytes : ByteArray)
+  /-- Not about the network: a timer finishes the task in this cell. -/
+  | timer (cell : Nat)
+  /-- The answer to a question about a name. -/
+  | resolved (cell : Nat) (answer : Except IO.Error (Array IPAddr))
+
+structure SignalWaiter where
+  signal : Std.Async.Signal
+  repeating : Bool
+  /-- The cell of the last `wait`; before the first one, the default action applies. -/
+  cell : Option Nat := none
+  stopped : Bool := false
 
 structure HostState where
   /-- `none` only for host 0, where everything runs that was not started on a `Host`. -/
   ip : Option IPAddr := none
   /-- After a power failure, until restarted. -/
   down : Bool := false
+  /-- How many milliseconds the wall clock is ahead. -/
+  clockOffset : Int := 0
+  signals : Array SignalWaiter := #[]
 
 structure Net where
   config : Network
@@ -181,7 +204,16 @@ structure Net where
   links : List (IPAddr × IPAddr × Link) := []
   cuts : List (IPAddr × IPAddr) := []
 
-/-- What an action on the network or a disk works on. -/
+/-- What a simulation finds around it. -/
+structure Environment where
+  /-- The wall clock at the start, in milliseconds since 1970. -/
+  startTime : Nat
+  variables : List (String × String)
+  stdin : List String
+  runProcess : IO.Process.SpawnArgs → Except IO.Error IO.Process.Output
+  dns : List (String × Array IPAddr)
+
+/-- What an action on the network, a disk, or the rest of the system works on. -/
 structure World where
   now : Nat
   /-- The host of the thread that performs the action. -/
@@ -189,6 +221,7 @@ structure World where
   net : Net
   /-- One for each host. -/
   disks : Array Disk
+  env : Environment
   heap : Heap
   /-- Cells written so far, and messages for the trace, latest first. -/
   written : List Nat := []
@@ -354,8 +387,15 @@ def tryRead (s size : Nat) : M (Option (Except IO.Error (Option ByteArray))) := 
   else if t.broken then return some (.error Errno.notConnected)
   else return none
 
-/-- Serve the `recv?` in progress, if possible. -/
+def isReadable (t : Tcp) : Bool :=
+  t.closed || t.inbox.size > 0 || t.eof || t.error.isSome || t.broken || !t.phase matches .connected
+
+/-- Serve the `recv?` in progress, or those waiting for something to receive, if possible. -/
 def finishReader (s : Nat) : M Unit := do
+  let t ← getTcp s
+  if t.reader.isNone && isReadable t then
+    modifyTcp s ({ · with watchers := [] })
+    for cell in t.watchers do resolve cell (.ok ())
   if let some (cell, size) := (← getTcp s).reader then
     if let some r ← tryRead s size then
       modifyTcp s ({ · with reader := none })
@@ -385,7 +425,8 @@ def reset (s : Nat) : M Unit := do
 def closeConnection (s : Nat) : M Unit := do
   let t ← getTcp s
   if t.closed then return
-  modifyTcp s ({ · with closed := true, reader := none, writers := [] })
+  modifyTcp s ({ · with closed := true, reader := none, writers := [], watchers := [] })
+  for cell in t.watchers do resolve cell (.ok ())
   if let some (cell, _) := t.reader then
     resolve cell (.error Errno.canceled : Except _ (Option ByteArray))
   for (cell, _) in t.writers do resolve cell (.error Errno.canceled : Except _ Unit)
@@ -483,7 +524,9 @@ def established (s : Nat) : M Unit := do
   else if let some cell := t.acceptor then
     modifyTcp l ({ · with acceptor := none })
     resolve cell (.ok s)
-  else modifyTcp l fun t => { t with queue := t.queue ++ [s] }
+  else
+    modifyTcp l fun t => { t with queue := t.queue ++ [s], acceptWatchers := [] }
+    for cell in t.acceptWatchers do resolve cell (.ok ())
 
 /-! ## TCP: operations
 
@@ -541,6 +584,23 @@ def accept (s : Nat) : M Nat := do
     let cell ← newCell
     modifyTcp s ({ · with acceptor := cell })
     return cell
+
+/-- The cell is resolved once `accept` would not have to wait. -/
+def watchAccept (s : Nat) : M Nat := do
+  let t ← getTcp s
+  if t.closed || t.backlog.isNone || !t.queue.isEmpty then return ← finished (.ok ())
+  let cell ← newCell
+  modifyTcp s fun t => { t with acceptWatchers := cell :: t.acceptWatchers }
+  return cell
+
+/-- The cell is resolved once `recv?` would not have to wait. -/
+def watchTcp (s : Nat) : M Nat := do
+  if isReadable (← getTcp s) then return ← finished (.ok ())
+  let cell ← newCell
+  modifyTcp s fun t => { t with watchers := cell :: t.watchers }
+  return cell
+
+def tcpReadable (s : Nat) : M Bool := return isReadable (← getTcp s)
 
 def connect (s : Nat) (addr : SocketAddress) : M Nat := do
   let t ← getTcp s
@@ -609,6 +669,7 @@ def closeTcp (s : Nat) : M Unit := do
   else if !t.closed then
     modifyTcp s ({ · with closed := true, acceptor := none, queue := [] })
     if let some cell := t.acceptor then resolve cell (.error Errno.canceled : Except _ Nat)
+    for cell in t.acceptWatchers do resolve cell (.ok ())
     for c in t.queue do closeConnection c
 
 def tcpSockName (s : Nat) : M (Except IO.Error SocketAddress) := do
@@ -688,6 +749,16 @@ def udpRecv (s : Nat) (size : Nat) : M Nat := do
     modifyUdp s ({ · with reader := some (cell, size) })
     return cell
 
+/-- The cell is resolved once `recv` would not have to wait. -/
+def watchUdp (s : Nat) : M Nat := do
+  let _ ← udpAddress s .ipv4
+  if !(← getUdp s).inbox.isEmpty then return ← finished (.ok ())
+  let cell ← newCell
+  modifyUdp s fun u => { u with watchers := cell :: u.watchers }
+  return cell
+
+def udpReadable (s : Nat) : M Bool := return !(← getUdp s).inbox.isEmpty
+
 def datagram (src dst : SocketAddress) (data : ByteArray) : M Unit := do
   let net := (← get).net
   let target := (List.range net.udp.size).reverse.find? fun i => net.udp[i]?.any fun u =>
@@ -699,6 +770,9 @@ def datagram (src dst : SocketAddress) (data : ByteArray) : M Unit := do
   if u.inbox.foldl (· + ·.1.size) data.size > net.config.bufferSize then lost "buffer full" else
   log s!"udp {src} -> {dst}: {data.size} bytes"
   modifyUdp s ({ · with inbox := u.inbox ++ [(data, src)] })
+  if u.reader.isNone then
+    modifyUdp s ({ · with watchers := [] })
+    for cell in u.watchers do resolve cell (.ok ())
   if let some (cell, size) := u.reader then
     if let some r ← tryReceive s size then
       modifyUdp s ({ · with reader := none })
@@ -712,6 +786,80 @@ def udpPeerName (s : Nat) : M (Except IO.Error SocketAddress) := do
   if u.bound.isNone then return .error Errno.badFileDescriptor
   return u.remote.elim (.error Errno.notConnected) .ok
 
+/-! ## Names, timers and signals -/
+
+/-- Host names are answered after a millisecond, numeric addresses at once. -/
+def getAddrInfo (host : String) (family : Option AddressFamily) : M Nat := do
+  let fits (a : IPAddr) := family.all (· == a.family)
+  let literal := (IPv4Addr.ofString host).map IPAddr.v4 <|> (IPv6Addr.ofString host).map IPAddr.v6
+  if let some a := literal then
+    if fits a then return ← finished (.ok #[a])
+  let r : Except IO.Error (Array IPAddr) := match (← get).env.dns.lookup host with
+    | some addrs => if (addrs.filter fits).isEmpty then .error Errno.unknownName else .ok (addrs.filter fits)
+    | none => .error Errno.unknownName
+  let cell ← newCell
+  schedule ((← get).now + 1000000) (.resolved cell r)
+  return cell
+
+def startTimer (ms : Nat) : M Nat := do
+  let cell ← newCell
+  schedule ((← get).now + ms * 1000000) (.timer cell)
+  return cell
+
+def modifyHost (host : Nat) (f : HostState → HostState) : M Unit :=
+  modifyNet fun n => { n with hosts := n.hosts.modify host f }
+
+/-- Milliseconds since 1970 according to the host. -/
+def wallClock : M Int := do
+  let w ← get
+  let offset := (w.net.hosts[w.host]?.map (·.clockOffset)).getD 0
+  return w.env.startTime + w.now / 1000000 + offset
+
+def newSignalWaiter (signal : Std.Async.Signal) (repeating : Bool) : M Nat := do
+  let w ← get
+  modifyHost w.host fun h => { h with signals := h.signals.push { signal, repeating } }
+  return (w.net.hosts[w.host]?.map (·.signals.size)).getD 0
+
+def modifySignal (s : Nat) (f : SignalWaiter → SignalWaiter) : M Unit := do
+  modifyHost (← get).host fun h => { h with signals := h.signals.modify s f }
+
+def isFinished (cell : Nat) : M Bool := return (← get).heap[cell]? matches some (.task (some _) _)
+
+def waitSignal (s : Nat) : M Nat := do
+  let w ← get
+  let some x := w.net.hosts[w.host]?.bind (·.signals[s]?) | finished (.error Errno.invalidArgument : Except _ Int)
+  let last ← match x.cell with
+    | some c => if x.repeating && (← isFinished c) then pure none else pure (some c)
+    | none => pure none
+  if let some c := last then return c
+  if x.stopped then return ← finished (.error Errno.promiseDropped : Except _ Int)
+  let cell ← newCell
+  modifySignal s ({ · with cell })
+  return cell
+
+def stopSignal (s : Nat) : M Unit := do
+  let w ← get
+  let some x := w.net.hosts[w.host]?.bind (·.signals[s]?) | return
+  modifySignal s ({ · with stopped := true })
+  if let some c := x.cell then resolve c (.error Errno.promiseDropped : Except _ Int)
+
+/-- As in `man 7 signal`, like `Std.Async.Signal`, where it is private. -/
+def signalNumber : Std.Async.Signal → Int
+  | .sighup => 1 | .sigint => 2 | .sigquit => 3 | .sigtrap => 5 | .sigabrt => 6 | .sigusr1 => 10
+  | .sigusr2 => 12 | .sigalrm => 14 | .sigterm => 15 | .sigchld => 17 | .sigcont => 18
+  | .sigtstp => 20 | .sigttin => 21 | .sigttou => 22 | .sigurg => 23 | .sigxcpu => 24
+  | .sigxfsz => 25 | .sigvtalrm => 26 | .sigprof => 27 | .sigwinch => 28 | .sigio => 29
+  | .sigsys => 31
+
+/-- Send a signal to the process on a host. False if it dies of it. -/
+def sendSignal (host : Nat) (signal : Std.Async.Signal) : M Bool := do
+  let signals := ((← get).net.hosts[host]?.map (·.signals)).getD #[]
+  let listening := signals.filter fun s => s.signal == signal && s.cell.isSome && !s.stopped
+  for s in listening do
+    if let some c := s.cell then resolve c (.ok (signalNumber signal))
+  let ignored := signal matches .sigchld | .sigcont | .sigurg | .sigwinch | .sigtstp | .sigttin | .sigttou
+  return ignored || !listening.isEmpty
+
 /-! ## Hosts -/
 
 /-- The process on a host ends, and the operating system closes its sockets. -/
@@ -720,19 +868,22 @@ def endProcess (host : Nat) : M Unit := do
   for (t, s) in net.tcp.zipIdx do if t.host == host then closeTcp s
   modifyNet fun n => { n with
     udp := n.udp.map fun u => if u.host == host then { u with closed := true } else u }
+  modifyHost host ({ · with signals := #[] })
 
 /-- A host vanishes from the network without a word. -/
 def powerOff (host : Nat) : M Unit := modifyNet fun n => { n with
   tcp := n.tcp.map fun t =>
     if t.host == host then { t with closed := true, wire := [], unsent := .empty } else t
   udp := n.udp.map fun u => if u.host == host then { u with closed := true } else u
-  hosts := n.hosts.modify host ({ · with down := true }) }
+  hosts := n.hosts.modify host ({ · with down := true, signals := #[] }) }
 
 def handle : NetEvent → M Unit
   | .arrival s => arrival s
   | .established s => established s
   | .rejected s => reset s
   | .datagram src dst data => datagram src dst data
+  | .timer cell => resolve cell (.ok ())
+  | .resolved cell r => resolve cell r
 
 end Net
 end Internal

@@ -32,4 +32,47 @@ inductive Cell where
 
 abbrev Heap := Array Cell
 
+/-! ## What a step has to do with others -/
+
+/-- Something that threads share. -/
+inductive Resource where
+  | cell (i : Nat)
+  | tcp (i : Nat)
+  | udp (i : Nat)
+  /-- The order in which messages to this address arrive. -/
+  | address (a : String)
+  /-- All sockets. -/
+  | sockets
+  | ports
+  /-- Links between hosts and random numbers of the network. -/
+  | links
+  | disk (host : Nat)
+  /-- Everything there is besides cells and the resources below. -/
+  | world
+  /-- What is printed, and whether the simulation has ended. -/
+  | console
+  | random
+  /-- The queue for workers. -/
+  | workers
+  | everything
+  deriving BEq, Repr
+
+structure Access where
+  resource : Resource
+  write : Bool
+  deriving BEq, Repr
+
+def Resource.overlaps : Resource → Resource → Bool
+  | .everything, _ | _, .everything => true
+  | .world, r | r, .world => match r with
+    | .cell _ | .console | .random | .workers => false
+    | _ => true
+  | .sockets, .tcp _ | .sockets, .udp _ | .tcp _, .sockets | .udp _, .sockets => true
+  | a, b => a == b
+
+/-- Whether the order of two steps matters. If neither writes what the other one uses, executing them
+in either order gives the same, up to the numbers of new cells and threads. -/
+def conflict (a b : List Access) : Bool :=
+  a.any fun x => b.any fun y => (x.write || y.write) && x.resource.overlaps y.resource
+
 end IOSim.Internal

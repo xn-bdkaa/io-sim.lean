@@ -190,6 +190,8 @@ structure State where
   mainResult : Option Any := none
   /-- Latest first, as is `deviations`. -/
   trace : List Event := []
+  /-- What has been used, if someone wants to know. -/
+  accesses : Option (List Access) := none
   decisions : Nat := 0
   deviations : Schedule := []
 
@@ -214,6 +216,13 @@ def log (s : State) (thread : Nat) (kind : EventKind) : State :=
 
 def modify (s : State) (t : Nat) (f : Thread → Thread) : State :=
   { s with threads := s.threads.modify t f }
+
+def touch (s : State) (resource : Resource) (write : Bool) : State := match s.accesses with
+  | none => s
+  | some l => { s with accesses := some ({ resource, write } :: l) }
+
+def touchCells (s : State) (cells : List Nat) (write : Bool) : State :=
+  cells.foldl (fun s c => s.touch (.cell c) write) s
 
 def goto (s : State) (t : Nat) (code : Prog) : State := s.modify t ({ · with code })
 
@@ -243,7 +252,7 @@ def wake (s : State) (t : Nat) : State :=
 /-- Start a thread, or queue it for a worker if it needs one. -/
 def start (s : State) (t : Nat) : State :=
   if s.config.workers.isSome && s.threads[t]?.any (·.prio ≤ Task.Priority.max) then
-    { s.modify t ({ · with status := .queued }) with pool := s.pool ++ [t] }
+    { s.modify t ({ · with status := .queued }) with pool := s.pool ++ [t] }.touch .workers true
   else s.wake t
 
 /-- The value and cancellation flag of a finished task. -/
@@ -254,6 +263,8 @@ def finishedTask? (s : State) (cell : Nat) : Option (Any × Bool) :=
 
 /-- Let a thread wait. -/
 def suspend (s : State) (t : Nat) (status : Status) : State :=
+  -- Its worker may take another thread.
+  let s := if s.config.workers.isSome then s.touch .workers true else s
   { s.modify t ({ · with status }) with waiting := s.waiting.push t }
 
 /-- Wake the threads that these cells may unblock. -/
@@ -277,6 +288,7 @@ def notify (s : State) (written : List Nat) : State :=
           let heap := if !canceled then s.heap else s.heap.modify th.cell fun
             | .task v _ => .task v true
             | c => c
+          let s := if canceled then s.touch (.cell th.cell) true else s
           ({ s with heap }.goto t (k v)).start t
         | _, _ => s
       | _ => s
@@ -302,6 +314,8 @@ def onWorld (s : State) (process : Nat) (act : StateM World α) : α × State :=
   let host := (s.procs[process]?.map (·.host)).getD 0
   let (a, w) := act { now := s.time, host, process, procs := s.procs, pipes := s.pipes, net := s.net, disks := s.disks, env := s.env, heap := s.heap }
   let events := w.log.map fun msg => { time := s.time, thread := none, kind := .network msg : Event }
+  let s := (if w.precise then s else s.touch .world true).touchCells w.written true
+  let s := { s with accesses := s.accesses.map (w.accesses ++ ·) }
   (a, { s with net := w.net, disks := w.disks, procs := w.procs, pipes := w.pipes, env := w.env, heap := w.heap, trace := events ++ s.trace }.notify w.written)
 
 /-- End all threads of these processes. -/
@@ -323,7 +337,8 @@ def finish (s : State) (t : Nat) (th : Thread) (r : Any) : Step :=
   let s := { s with heap := s.heap.modify th.cell fun
     | .task _ canceled => .task (some r) canceled
     | c => c }
-  let s := s.notify [th.cell]
+  let s := if s.config.workers.isSome then s.touch .workers true else s
+  let s := (s.touch (.cell th.cell) true).notify [th.cell]
   let isOver (s : State) := !s.threads.any fun x => x.process == th.process && x.status != .finished
   if th.process == 0 then match s.mainResult with
     | some r => if !s.config.awaitTasks || isOver s then .halt (.ok r) s else .more s
@@ -359,10 +374,13 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
     .more <| s.modify t ({ · with code := body (), handlers := h :: th.handlers })
   | .popHandler k => .more <| s.modify t ({ · with code := k (), handlers := th.handlers.tail })
   | .atomic op act => match act { thread := t, cell := th.cell } s.heap with
-    | .done heap next written visible =>
+    | .done heap next written visible read =>
+      let s := (s.touchCells op.cell.toList (!op.readOnly)).touchCells written true
+      let s := s.touchCells read false
       let s := (({ s with heap }.goto t next).log t (.op op)).notify written
       .more (if visible then { s with current := none, runq := s.runq ++ [t] } else s)
     | .block on lendsWorker =>
+      let s := (s.touchCells op.cell.toList false).touchCells on false
       .more { (s.log t (.blocked op)).suspend t (.blocked on lendsWorker) with current := none }
     | .misuse msg => .halt (.misuse t msg) (s.log t (.op op))
   | .spawn prio child k =>
@@ -374,11 +392,15 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
       -- The parent stays in front, but at this point the child may run first.
       current := none, runq := t :: s.runq }
     match child with
-    | .after dep k => match s.finishedTask? dep with
+    | .after dep k =>
+      let s := s.touch (.cell dep) false
+      match s.finishedTask? dep with
       | some (v, _) => .more ((s.goto c (k v)).start c)
       | none => .more (s.suspend c (.after dep))
     | _ => .more (s.start c)
-  | .after dep k => match s.finishedTask? dep with
+  | .after dep k =>
+    let s := s.touch (.cell dep) false
+    match s.finishedTask? dep with
     | some (v, _) => .more (s.goto t (k v))
     | none => .more { s.suspend t (.after dep) with current := none }
   | .sleep ms k =>
@@ -389,12 +411,12 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .now k => .more (s.goto t (k s.time))
   | .rand lo hi k =>
     let (n, gen) := randNat s.gen lo hi
-    .more ({ s with gen }.goto t (k n))
+    .more (({ s with gen }.goto t (k n)).touch .random true)
   | .world name act =>
     let (next, s) := (s.log t (.op { name })).onWorld th.process act
     .more { s.goto t next with current := none, runq := s.runq ++ [t] }
   | .startProcess act main k =>
-    let (r, s) := s.onWorld th.process act
+    let (r, s) := (s.touch .everything true).onWorld th.process act
     let s := s.goto t (k r)
     match r with
     | .error _ => .more s
@@ -404,16 +426,18 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
   | .startProgram name args act k => match s.config.programs.lookup name with
     | none => .more (s.goto t (k none))
     | some program =>
-      let (r, s) := s.onWorld th.process act
+      let (r, s) := (s.touch .everything true).onWorld th.process act
       let s := (s.goto t (k (some r))).log t (.op { name := s!"run {name} {args}" })
       let s := s.log t (.spawn s.threads.size)
       .more ({ s with current := none, runq := t :: s.runq }.startMain r.1 (Program.prog program args))
   | .stopProcesses name act k =>
-    let (ended, s) := ((s.goto t k).log t (.op { name })).onWorld th.process act
+    let s := ((s.goto t k).log t (.op { name })).touch .everything true
+    let (ended, s) := s.onWorld th.process act
     -- The thread may itself be in one of them, and end here.
     let s := s.killThreads ended
     .more { s with runq := s.runq ++ s.current.toList, current := none }
   | .print error text k =>
+    let s := s.touch .console true
     let p := s.procs[th.process]?.getD {}
     match if error then p.stderr else p.stdout with
     | .console => .more ((s.goto t (k false)).log t (.print error text))
@@ -423,9 +447,9 @@ def exec (s : State) (t : Nat) (th : Thread) : Step :=
       let procs := s.procs.modify th.process fun p =>
         if error then { p with errBuffer := p.errBuffer ++ data }
         else { p with outBuffer := p.outBuffer ++ data }
-      .more ({ s with procs }.goto t (k (error || p.outBuffer.size + data.size ≥ 4096)))
+      .more (({ s with procs }.touch .world true).goto t (k (error || p.outBuffer.size + data.size ≥ 4096)))
   | .exit code =>
-    let s := s.log t (.op { name := s!"exit with code {code}" })
+    let s := (s.log t (.op { name := s!"exit with code {code}" })).touch .everything true
     if th.process == 0 then .halt (.exited code) s else
     let s := (s.onWorld th.process (Procs.finish th.process code.toUInt32 (flush := true))).2
     .more (s.killThreads [th.process])
@@ -438,31 +462,35 @@ def pick (s : State) (i : Nat) : State :=
     decisions := s.decisions + 1
     deviations := if i == 0 then s.deviations else (s.decisions, i) :: s.deviations }
 
+/-- What happens before a thread is chosen, if anything: a worker takes a thread, or everything due at
+this very instant. Only if no thread can run, time advances. -/
+def settle? (s : State) : Option Step :=
+  if let some s := s.assignWorker? then some (.more s) else
+  let isDue (time : Nat) := s.runq.isEmpty || time ≤ s.time
+  let sleeper? := s.timers.head?.filter (isDue ·.1)
+  let event? := s.net.events.head?.filter (isDue ·.1)
+  match sleeper?, event? with
+  | some (time, t), none => some (.more (wakeSleeper time t))
+  | none, some (time, e) => some (.more (netEvent time e))
+  | some (time, t), some (time', e) =>
+    some (.more (if time ≤ time' then wakeSleeper time t else netEvent time' e))
+  | none, none => if s.runq.isEmpty then some (.halt (.deadlock s.unfinished) s) else none
+where
+  wakeSleeper (time t : Nat) : State :=
+    { s with time, timers := s.timers.tail }.wake t |>.log t .wake
+  netEvent (time : Nat) (e : NetEvent) : State :=
+    ({ s with time, net := { s.net with events := s.net.events.tail } }.onWorld 0 (Net.precise (Net.handle e))).2
+
 def step (s : State) : Step :=
   match s.current with
   | some t => match s.threads[t]? with
     | some th => s.exec t th
     | none => .more { s with current := none }
-  | none =>
-    if let some s := s.assignWorker? then .more s else
-    -- Everything due at this very instant happens before any thread runs.
-    let isDue (time : Nat) := s.runq.isEmpty || time ≤ s.time
-    let sleeper? := s.timers.head?.filter (isDue ·.1)
-    let event? := s.net.events.head?.filter (isDue ·.1)
-    match sleeper?, event? with
-    | some (time, t), none => .more (wakeSleeper time t)
-    | none, some (time, e) => .more (netEvent time e)
-    | some (time, t), some (time', e) =>
-      .more (if time ≤ time' then wakeSleeper time t else netEvent time' e)
-    | none, none => match s.runq with
-      | [] => .halt (.deadlock s.unfinished) s
+  | none => match s.settle? with
+    | some step => step
+    | none => match s.runq with
       | [t] => .more { s with current := some t, runq := [] }
       | _ => .choose s
-where
-  wakeSleeper (time t : Nat) : State :=
-    { s with time, timers := s.timers.tail }.wake t |>.log t .wake
-  netEvent (time : Nat) (e : NetEvent) : State :=
-    ({ s with time, net := { s.net with events := s.net.events.tail } }.onWorld 0 (Net.handle e)).2
 
 end State
 

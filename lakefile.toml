@@ -8,7 +8,7 @@ name = "IOSim"
 
 [[lean_lib]]
 name = "Tests"
-roots = ["Tests", "NetTests", "HostTests", "RaftTests", "AsyncTests", "ProcessTests"]
+roots = ["Tests", "NetTests", "HostTests", "RaftTests", "AsyncTests", "ProcessTests", "ExploreTests"]
 
 [[lean_exe]]
 name = "tests"
@@ -21,3 +21,7 @@ globs = ["Examples.+"]
 [[lean_exe]]
 name = "raftfuzz"
 root = "RaftFuzz"
+
+[[lean_exe]]
+name = "exploretest"
+root = "ExploreTest"

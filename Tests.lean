@@ -4,6 +4,7 @@ import HostTests
 import RaftTests
 import AsyncTests
 import ProcessTests
+import ExploreTests
 
 /-! The simulations are checked at build time by `#guard`; `lake test` runs the programs in `IO`
 (some of the results expected there need at least two workers). -/
@@ -241,7 +242,7 @@ def abandon (m : Type → Type) [MonadConc m] : m Unit := do
   (ends "deadlock, stuck: main")
 
 #guard [none, some 0, some 1].all fun cap =>
-  explore (fun _ => pipe _ cap 2) (yields [0, 1]) (maxDeviations := 2) |>.isPassed
+  explore (fun _ => pipe _ cap 2) (yields [0, 1]) |>.isPassed
 #guard [none, some 0, some 1, some 2].all fun cap =>
   fuzz (fun _ => pipe _ cap 5) (yields (List.range 5)) (runs := 200) |>.isPassed
 #guard fuzz (fun _ => semaphore _) (·.value?.any (· ≤ 2)) (runs := 200) |>.isPassed
@@ -268,9 +269,8 @@ def interleavings : List (List Nat) :=
 
 -- Exhaustive exploration reaches every interleaving, and nothing else.
 #guard interleavings.all fun order =>
-  !(explore (fun _ => interleave _) (!yields order ·) (maxDeviations := 100)).isPassed
-#guard match explore (fun _ => interleave _) (·.value?.any interleavings.contains)
-    (maxDeviations := 100) with
+  !(explore (fun _ => interleave _) (!yields order ·)).isPassed
+#guard match explore (fun _ => interleave _) (·.value?.any interleavings.contains) with
   | .passed _ .exhaustive => true
   | _ => false
 

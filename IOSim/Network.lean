@@ -233,6 +233,9 @@ structure World where
   /-- Cells written so far, and messages for the trace, latest first. -/
   written : List Nat := []
   log : List String := []
+  /-- What the action has used, provided that it is `precise` about it. -/
+  accesses : List Access := []
+  precise : Bool := false
 
 namespace Net
 
@@ -241,15 +244,29 @@ abbrev M := StateM World
 /-! ## Basics -/
 
 def modifyNet (f : Net → Net) : M Unit := modify fun w => { w with net := f w.net }
-def getTcp (s : Nat) : M Tcp := return (← get).net.tcp[s]!
-def modifyTcp (s : Nat) (f : Tcp → Tcp) : M Unit :=
+def touch (resource : Resource) (write : Bool) : M Unit := modify fun w =>
+  let a := { resource, write }
+  if w.accesses.contains a then w else { w with accesses := a :: w.accesses }
+/-- For actions that only use the network through the functions here. -/
+def precise (x : M α) : M α := do modify ({ · with precise := true }); x
+/-- All sockets. Use `getTcp` and `getUdp` for single ones. -/
+def sockets : M (Array Tcp × Array Udp) := do
+  touch .sockets false
+  let { net, .. } ← get
+  return (net.tcp, net.udp)
+def getTcp (s : Nat) : M Tcp := do touch (.tcp s) false; return (← get).net.tcp[s]!
+def modifyTcp (s : Nat) (f : Tcp → Tcp) : M Unit := do
+  touch (.tcp s) true
   modifyNet fun n => { n with tcp := n.tcp.modify s f }
-def getUdp (s : Nat) : M Udp := return (← get).net.udp[s]!
-def modifyUdp (s : Nat) (f : Udp → Udp) : M Unit :=
+def getUdp (s : Nat) : M Udp := do touch (.udp s) false; return (← get).net.udp[s]!
+def modifyUdp (s : Nat) (f : Udp → Udp) : M Unit := do
+  touch (.udp s) true
   modifyNet fun n => { n with udp := n.udp.modify s f }
 def log (msg : String) : M Unit := modify fun w => { w with log := msg :: w.log }
 
 def random (lo hi : Nat) : M Nat := do
+  if lo ≥ hi then return lo
+  touch .links true
   let (n, gen) := randNat (← get).net.gen lo hi
   modifyNet ({ · with gen })
   return n
@@ -324,16 +341,19 @@ def available (host : Nat) (a : SocketAddress) : M Bool := do
 /-- Choose a port if none is given. -/
 def assignPort (a : SocketAddress) : M SocketAddress := do
   if a.port != 0 then return a
+  touch .ports true
   let port := (← get).net.nextPort
   modifyNet ({ · with nextPort := if port == 65535 then 49152 else port + 1 })
   return withPort a port
 
 def link (a b : SocketAddress) : M Link := do
+  touch .links false
   let net := (← get).net
   let same := fun (x, y) => (x, y) == (a.ipAddr, b.ipAddr) || (y, x) == (a.ipAddr, b.ipAddr)
   return (net.links.find? fun (x, y, _) => same (x, y)).elim net.config.link (·.2.2)
 
 def isCut (a b : SocketAddress) : M Bool := do
+  touch .links false
   let net := (← get).net
   let cut := net.cuts.any fun (x, y) =>
     (x, y) == (a.ipAddr, b.ipAddr) || (y, x) == (a.ipAddr, b.ipAddr)
@@ -353,12 +373,17 @@ def _root_.IOSim.Internal.Tcp.ends (t : Tcp) : SocketAddress × SocketAddress :=
 def transmit (s : Nat) (seg : Segment) : M Unit := do
   let t ← getTcp s
   let time ← arrivalTime t.ends.1 t.ends.2
+  -- Segments that arrive at the same time are handled in the order in which they were sent.
+  match t.peer with
+  | some p => touch (.tcp p) true
+  | none => touch (.address (toString t.ends.2)) true
   modifyTcp s fun t => { t with wire := t.wire ++ [(time, seg)], active := true }
   if !t.active then schedule time (.arrival s)
 
 /-- Tell the sender of an unexpected segment. -/
 def reject (s : Nat) : M Unit := do
   let t ← getTcp s
+  touch (.tcp s) true
   schedule (← arrivalTime t.ends.2 t.ends.1) (.rejected s)
 
 /-- Put on the wire what fits in the buffers, then the FIN if it is due. -/
@@ -451,7 +476,7 @@ def closeConnection (s : Nat) : M Unit := do
 
 def findListener (dst : SocketAddress) : M (Option Nat) := do
   let net := (← get).net
-  return net.tcp.findIdx? fun t =>
+  return (← sockets).1.findIdx? fun t =>
     !t.closed && t.backlog.isSome && t.bound.any (receives net t.host · dst)
 
 /-- A segment from `s` has arrived. -/
@@ -562,7 +587,7 @@ def listen (s : Nat) (backlog : Nat) : M (Except IO.Error Unit) := do
     | none => assignPort (unspecified .ipv4)
   let net := (← get).net
   let mine ← concrete t.host addr
-  let used ← net.tcp.zipIdx.anyM fun (o, i) => do
+  let used ← (← sockets).1.zipIdx.anyM fun (o, i) => do
     if i == s || o.closed || o.backlog.isNone then return false
     let some a := o.bound | return false
     return receives net o.host a mine || receives net t.host addr (← concrete o.host a)
@@ -733,7 +758,9 @@ def udpSend (s : Nat) (data : ByteArray) (addr : Option SocketAddress) :
   let copies := if ← chance l.duplicate then 2 else 1
   for _ in [0:copies] do
     if ← chance l.loss then log s!"udp {src} -> {dst}: {data.size} bytes lost"
-    else schedule (← arrivalTime src dst) (.datagram src dst data)
+    else
+      touch (.address (toString dst)) true
+      schedule (← arrivalTime src dst) (.datagram src dst data)
   return .ok ()
 
 def tryReceive (s size : Nat) : M (Option (Except IO.Error (ByteArray × Option SocketAddress))) := do
@@ -768,6 +795,7 @@ def udpReadable (s : Nat) : M Bool := return !(← getUdp s).inbox.isEmpty
 
 def datagram (src dst : SocketAddress) (data : ByteArray) : M Unit := do
   let net := (← get).net
+  touch .sockets false
   let target := (List.range net.udp.size).reverse.find? fun i => net.udp[i]?.any fun u =>
     !u.closed && u.bound.any (receives net u.host · dst) && u.remote.all (· == src)
   let lost why := log s!"udp {src} -> {dst}: {data.size} bytes lost ({why})"

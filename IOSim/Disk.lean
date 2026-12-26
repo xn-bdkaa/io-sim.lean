@@ -37,6 +37,11 @@ abbrev M := StateM World
 /-- Operations that can fail. -/
 abbrev E := ExceptT IO.Error M
 
+/-- For actions that only use the disk of the host, and its clock. -/
+def precise (x : M α) : M α := do
+  Net.touch (.disk (← get).host) true
+  modify ({ · with precise := true })
+  x
 def disk : M Disk := do let w ← get; return w.disks[w.host]!
 def modifyDisk (f : Disk → Disk) : M Unit :=
   modify fun w => { w with disks := w.disks.modify w.host f }

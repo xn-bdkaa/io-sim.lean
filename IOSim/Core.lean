@@ -18,13 +18,14 @@ inductive ActResult (α : Type) where
   /-- `written` cells may unblock other threads. If the action is not `visible`, meaning no other
   thread can tell when it ran, the thread continues without a scheduling decision. -/
   | done (heap : Heap) (a : α) (written : List Nat := []) (visible : Bool := true)
+    (read : List Nat := [])
   /-- Try again once one of the cells is written. -/
   | block (on : List Nat) (lendsWorker : Bool := false)
   /-- The program did something Lean leaves undefined. -/
   | misuse (msg : String)
 
 def ActResult.map (f : α → β) : ActResult α → ActResult β
-  | .done h a w v => .done h (f a) w v
+  | .done h a w v r => .done h (f a) w v r
   | .block on l => .block on l
   | .misuse s => .misuse s
 
@@ -32,6 +33,8 @@ def ActResult.map (f : α → β) : ActResult α → ActResult β
 structure Op where
   name : String
   cell : Option Nat := none
+  /-- Whether the cell is only read. The result of the action tells about other cells. -/
+  readOnly : Bool := false
   deriving Repr, BEq
 
 instance : ToString Op where
@@ -150,9 +153,9 @@ instance : MonadFinally (IOSim σ) where
     let a ← tryCatch x fun e => do let _ ← f none; throw e
     return (a, ← f (some a))
 
-private def atomic (name : String) (cell : Option Nat) (act : Self → Heap → ActResult α) :
-    IOSim σ α :=
-  ⟨fun k => .atomic { name, cell } fun self h => (act self h).map k⟩
+private def atomic (name : String) (cell : Option Nat) (act : Self → Heap → ActResult α)
+    (readOnly := false) : IOSim σ α :=
+  ⟨fun k => .atomic { name, cell, readOnly } fun self h => (act self h).map k⟩
 
 /-- Allocation is invisible: no other thread knows the cell yet. -/
 private def alloc (name : String) (c : Cell) (wrap : Nat → α) : IOSim σ α :=
@@ -162,8 +165,9 @@ private def invalid : ActResult α := .misuse "internal error: ill-typed cell"
 
 /-! ## References -/
 
-private def modifyGetRef (name : String) (r : Ref σ α) (f : α → β × Option α) : IOSim σ β :=
-  atomic name r.id fun _ h => match h[r.id]? with
+private def modifyGetRef (name : String) (r : Ref σ α) (f : α → β × Option α)
+    (readOnly := false) : IOSim σ β :=
+  atomic (readOnly := readOnly) name r.id fun _ h => match h[r.id]? with
     | some (.ref v quiet) => match v.get α with
       | some a => match f a with
         | (b, some a) => .done (h.setIfInBounds r.id (.ref (.mk a) quiet)) b (visible := !quiet)
@@ -251,7 +255,7 @@ private def waitCondvar (c : Condvar σ) (x : BaseMutex σ) : IOSim σ Unit := d
     | some (.condvar ws) =>
       .done (h.setIfInBounds c.id (.condvar (ws ++ [self.thread]))) () [x.id] (visible := false)
     | _ => invalid
-  atomic "woken by condvar" c.id fun self h => match h[c.id]? with
+  atomic (readOnly := true) "woken by condvar" c.id fun self h => match h[c.id]? with
     | some (.condvar ws) =>
       if ws.contains self.thread then .block [c.id] else .done h () (visible := false)
     | _ => invalid
@@ -308,7 +312,7 @@ def Internal.startProgram (name : String) (args : List String)
 
 /-- Block the thread, without lending its worker, until the cell is resolved. -/
 def Internal.awaitCell (cell : Nat) : IOSim σ Unit :=
-  atomic "wait for" cell fun _ h => match h[cell]? with
+  atomic (readOnly := true) "wait for" cell fun _ h => match h[cell]? with
     | some (.task (some _) _) => .done h ()
     | _ => .block [cell]
 
@@ -347,7 +351,7 @@ instance : MonadConc (IOSim σ) where
   Ref := Ref σ
   mkRef a := alloc "mkRef" (.ref (.mk a) false) .mk
   mkGuardedRef a := alloc "mkRef" (.ref (.mk a) true) .mk
-  getRef r := modifyGetRef "get" r fun a => (a, none)
+  getRef r := modifyGetRef (readOnly := true) "get" r fun a => (a, none)
   setRef r a := modifyGetRef "set" r fun _ => ((), some a)
   modifyGetRef r f := modifyGetRef "modify" r fun a => let (b, a) := f a; (b, some a)
   BaseMutex := BaseMutex σ
@@ -381,20 +385,20 @@ instance : MonadConc (IOSim σ) where
   bindTask {_ β} t f prio := spawn prio <| t.after fun a => capture (f a) fun
     | .error e => .finish (.mk (Except.error e : Except IO.Error β))
     | .ok inner => inner.after fun r => .finish (.mk r)
-  wait t := atomic "wait for task" t.id? fun _ h => match t.peek h with
+  wait t := atomic (readOnly := true) "wait for task" t.id? fun _ h => match t.peek h with
     | some a => .done h a
     | none => .block t.id?.toList (lendsWorker := true)
   waitAny ts _ := atomic "waitAny" none fun _ h => match ts.findSome? (·.peek h) with
-    | some a => .done h a
+    | some a => .done h a (read := ts.filterMap (·.id?))
     | none => .block (ts.filterMap (·.id?))
   cancel t := atomic "cancel task" t.id? fun _ h => match t.id?.bind fun i => h[i]?.map (i, ·) with
     -- Like the runtime, do nothing if the task has finished.
     | some (i, .task none _) => .done (h.setIfInBounds i (.task none true)) ()
     | _ => .done h ()
   checkCanceled := atomic "checkCanceled" none fun self h => match h[self.cell]? with
-    | some (.task _ canceled) => .done h canceled
+    | some (.task _ canceled) => .done h canceled (read := [self.cell])
     | _ => invalid
-  hasFinished t := atomic "hasFinished" t.id? fun _ h => .done h (t.peek h).isSome
+  hasFinished t := atomic (readOnly := true) "hasFinished" t.id? fun _ h => .done h (t.peek h).isSome
   Promise := Promise σ
   newPromise := newPromise
   resolvePromise p a := atomic "resolve promise" p.id fun _ h => match h[p.id]? with
@@ -406,7 +410,7 @@ instance : MonadConc (IOSim σ) where
   sleep ms := ⟨.sleep ms.toNat⟩
   sleepTask ms := do
     let t : Task σ (Except IO.Error Unit) :=
-      netTask (← worldOp s!"timer {ms}ms" (Net.startTimer ms.toNat)) id
+      netTask (← worldOp s!"timer {ms}ms" (Net.precise (Net.startTimer ms.toNat))) id
     return (fun _ => ()) <$> t
   monoNanosNow := ⟨.now⟩
   rand lo hi := ⟨.rand lo hi⟩

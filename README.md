@@ -35,8 +35,23 @@ Simulations are pure, so they can be tests that run at build time: `#guard explo
   blocked on a mutex, a condition variable or `waitAny` keeps it;
 - tasks left running when `main` returns (`SimResult.unfinished`, `awaitTasks`).
 
-`explore` tries all schedules with few deviations from round robin. `fuzz` tries random ones, each with
-its own seed for `rand` and the network; replay a counterexample with its `seed` and `schedule`.
+## Finding schedules
+
+- `explore` checks **all** schedules, using dynamic partial-order reduction: of schedules that differ only
+  in the order of steps that have nothing to do with each other, it tries one. Four tasks that take the same
+  lock have 24, twenty tasks that share nothing have a single one. `Coverage.exhaustive` in the result
+  says that nothing is left, up to `Config.maxSteps` steps in each. It gives up after `maxSchedules`.
+- `fuzz` checks random schedules, for programs that are too large for that. Each run also has its own seed
+  for `rand` and the network, which `explore` does not vary.
+- `exploreNear` checks the schedules with few deviations from round robin.
+
+Counterexamples of the first two are simplified, and can be replayed with their `seed` and `schedule`. A
+property should depend on the outcome and on what is printed, not on the order of other events in the trace,
+nor on the numbers of threads.
+
+What `explore` leaves out depends on every operation of the simulator saying correctly what it uses. This
+is tested by comparing all outcomes of random programs with those of trying every schedule, at build
+time for a few, and for as many as you like with `lake exe exploretest [programs] [seed]`.
 
 ## Async
 
@@ -220,12 +235,12 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
   dropped blocks once it is full; in reality it gets an error.
 - Computation takes no simulated time, and one that diverges between two effects hangs the simulation.
 - Network: links are symmetric and have unlimited bandwidth, there is no multicast or keep-alive,
-  and unknown addresses refuse connections rather than being unreachable. `explore` varies
-  the order of threads, not what the network does; use `fuzz` for that.
+  and unknown addresses refuse connections rather than being unreachable.
 - Files: there are no symbolic links, permissions, or errors other than a full disk. `syncPath` takes 1 to
   10 ms; other file operations take no time. Handles are not flushed or unlocked when
   dropped, unlike in reality.
-- `explore` does not recognise equivalent schedules, unlike Haskell's `IOSimPOR`.
+- `explore` treats all files of a host as one thing, and likewise everything about processes and pipes, so
+  programs that use them have more schedules than necessary.
 
 ## Layout
 

@@ -78,8 +78,8 @@ def failsWith (s : String) (r : ExploreResult α) : Bool :=
     | .error e => (toString e).startsWith s
     | _ => false
 
-#guard failsWith "two leaders in term" (check .forgetVote 1 (batch := 1) (seed := 8595))
-#guard failsWith "node 1 disagrees" (check .commitOldTerm 1 (batch := 1) (seed := 14067))
+#guard failsWith "two leaders in term" (check .forgetVote 1 (batch := 1) (seed := 2340))
+#guard failsWith "node 1 disagrees" (check .commitOldTerm 1 (batch := 1) (seed := 52094))
 
 /-! ## `IO` -/
 

@@ -233,7 +233,7 @@ def lossy : Config := { network := { link := { loss := 30 } } }
 
 #guard yields true (runSim fun _ => tcpEcho _ false)
 #guard yields 10 (runSim fun _ => udpSum _ false false 5)
-#guard explore (fun _ => tcpEcho _ false) (yields true) (maxDeviations := 1) |>.isPassed
+#guard explore (fun _ => tcpEcho _ false) (yields true) |>.isPassed
 
 -- On a good network both of these bugs are invisible.
 #guard yields true (runSim fun _ => tcpEcho _ true)

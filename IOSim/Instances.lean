@@ -35,15 +35,24 @@ private def tryWorld (name : String) (act : StateM World (Except IO.Error α)) :
   | .ok a => return a
   | .error e => throw e
 
-private def startNet (α : Type) (wrap : α → β) (name : String) (act : StateM World Nat) :
+private def startWorld (α : Type) (wrap : α → β) (name : String) (act : StateM World Nat) :
     IOSim σ (Task σ (Except IO.Error β)) := do
   return netTask (← worldOp name act) wrap
+
+private def netOp (name : String) (act : StateM World α) : IOSim σ α := worldOp name (Net.precise act)
+private def tryNet (name : String) (act : StateM World (Except IO.Error α)) : IOSim σ α :=
+  tryWorld name (Net.precise act)
+private def startNet (α : Type) (wrap : α → β) (name : String) (act : StateM World Nat) :
+    IOSim σ (Task σ (Except IO.Error β)) := startWorld α wrap name (Net.precise act)
+private def diskOp (name : String) (act : StateM World α) : IOSim σ α := worldOp name (Disk.precise act)
+private def tryDisk (name : String) (act : StateM World (Except IO.Error α)) : IOSim σ α :=
+  tryWorld name (Disk.precise act)
 
 /-- The selector for something that can be tried without waiting, given `ready`, and a cell that
 tells when it might be worth it. -/
 private def selector (name : String) (ready : StateM World Bool) (watch : StateM World Nat)
     (get : IOSim σ α) : Conc.Selector (IOSim σ) α where
-  tryFn := do if ← worldOp s!"try {name}" ready then some <$> get else return none
+  tryFn := do if ← netOp s!"try {name}" ready then some <$> get else return none
   registerFn w := register w
   unregisterFn := pure ()
 where
@@ -58,18 +67,18 @@ instance : MonadNet (IOSim σ) where
   TcpServer := TcpSocket σ
   TcpClient := TcpSocket σ
   UdpSocket := UdpSocket σ
-  serverMk := return ⟨← worldOp "new tcp server" Net.newTcp⟩
-  serverBind s a := tryWorld s!"bind tcp {a}" (Net.tcpBind s.id a)
-  serverListen s n := tryWorld "listen" (Net.listen s.id n.toNat)
+  serverMk := return ⟨← netOp "new tcp server" Net.newTcp⟩
+  serverBind s a := tryNet s!"bind tcp {a}" (Net.tcpBind s.id a)
+  serverListen s n := tryNet "listen" (Net.listen s.id n.toNat)
   serverAcceptTask s := startNet Nat .mk "accept" (Net.accept s.id)
-  serverTryAccept s := do return (← tryWorld "tryAccept" (Net.tryAccept s.id)).map .mk
+  serverTryAccept s := do return (← tryNet "tryAccept" (Net.tryAccept s.id)).map .mk
   serverAcceptSelector s := selector "accept" (return (← Net.getTcp s.id).queue.isEmpty == false)
     (Net.watchAccept s.id) do
       Conc.waitOk (m := IOSim σ) (← startNet Nat TcpSocket.mk "accept" (Net.accept s.id))
-  serverClose s := worldOp "close tcp server" (Net.closeTcp s.id)
-  serverSockName s := tryWorld "getSockName" (Net.tcpSockName s.id)
-  clientMk := return ⟨← worldOp "new tcp client" Net.newTcp⟩
-  clientBind s a := tryWorld s!"bind tcp {a}" (Net.tcpBind s.id a)
+  serverClose s := netOp "close tcp server" (Net.closeTcp s.id)
+  serverSockName s := tryNet "getSockName" (Net.tcpSockName s.id)
+  clientMk := return ⟨← netOp "new tcp client" Net.newTcp⟩
+  clientBind s a := tryNet s!"bind tcp {a}" (Net.tcpBind s.id a)
   clientConnectTask s a := startNet Unit id s!"connect to {a}" (Net.connect s.id a)
   clientSendTask s d := startNet Unit id s!"send {d.size} bytes" (Net.tcpSend s.id d)
   clientRecvTask s n := startNet (Option ByteArray) id "recv?" (Net.tcpRecv s.id n.toNat)
@@ -77,12 +86,12 @@ instance : MonadNet (IOSim σ) where
     Conc.waitOk (m := IOSim σ)
       (← startNet (Option ByteArray) id "recv?" (Net.tcpRecv s.id n.toNat))
   clientShutdownTask s := startNet Unit id "shutdown" (Net.shutdown s.id)
-  clientClose s := worldOp "close tcp client" (Net.closeTcp s.id)
-  clientSockName s := tryWorld "getSockName" (Net.tcpSockName s.id)
-  clientPeerName s := tryWorld "getPeerName" (Net.tcpPeerName s.id)
-  udpMk := return ⟨← worldOp "new udp socket" Net.newUdp⟩
-  udpBind s a := tryWorld s!"bind udp {a}" (Net.udpBind s.id a)
-  udpConnect s a := tryWorld s!"connect udp to {a}" (Net.udpConnect s.id a)
+  clientClose s := netOp "close tcp client" (Net.closeTcp s.id)
+  clientSockName s := tryNet "getSockName" (Net.tcpSockName s.id)
+  clientPeerName s := tryNet "getPeerName" (Net.tcpPeerName s.id)
+  udpMk := return ⟨← netOp "new udp socket" Net.newUdp⟩
+  udpBind s a := tryNet s!"bind udp {a}" (Net.udpBind s.id a)
+  udpConnect s a := tryNet s!"connect udp to {a}" (Net.udpConnect s.id a)
   udpSendTask s d a := startNet Unit id s!"send {d.size} bytes" do
     Net.finished (← Net.udpSend s.id d a)
   udpRecvTask s n := startNet (ByteArray × Option SocketAddress) id "recv" (Net.udpRecv s.id n.toNat)
@@ -90,8 +99,8 @@ instance : MonadNet (IOSim σ) where
     Conc.waitOk (m := IOSim σ)
       (← startNet (ByteArray × Option SocketAddress) id "recv" (Net.udpRecv s.id n.toNat))
   getAddrInfoTask h _ f := startNet (Array IPAddr) id s!"look up {h}" (Net.getAddrInfo h f)
-  udpSockName s := tryWorld "getSockName" (Net.udpSockName s.id)
-  udpPeerName s := tryWorld "getPeerName" (Net.udpPeerName s.id)
+  udpSockName s := tryNet "getSockName" (Net.udpSockName s.id)
+  udpPeerName s := tryNet "getPeerName" (Net.udpPeerName s.id)
 
 /-! ### Faults, for the test around a program -/
 
@@ -123,7 +132,7 @@ private def onFile (h : FileHandle σ) (x : IOSim σ α) : IOSim σ α :=
   if h.pipe.isSome then throw (.unsupportedOperation 29 "invalid seek") else x
 
 private def flushHandle (h : FileHandle σ) : IOSim σ Unit := match h.pipe with
-  | none => tryWorld "flush" (Disk.flush h.id)
+  | none => tryDisk "flush" (Disk.flush h.id)
   | some i => do writePipe i (← worldOp "flush" (Procs.takeBuffer h.id))
 
 private def bytesToString (b : ByteArray) : IOSim σ String := match String.fromUTF8? b with
@@ -140,58 +149,58 @@ private def lockHandle (h : FileHandle σ) (exclusive : Bool) : Nat → IOSim σ
   | n + 1 => do
     let watch : StateM World (Option Nat) := do
       if ← Disk.tryLock h.id exclusive then return none else some <$> Disk.watchLock h.id
-    if let some cell ← worldOp "lock file" watch then
+    if let some cell ← diskOp "lock file" watch then
       let t : Task σ (Except IO.Error Unit) := netTask cell id
       discard (Conc.wait (m := IOSim σ) t)
       lockHandle h exclusive n
 
 instance : MonadFS (IOSim σ) where
   Handle := FileHandle σ
-  openHandle p mode := return ⟨← tryWorld s!"open {p}" (Disk.openHandle p mode), none⟩
+  openHandle p mode := return ⟨← tryDisk s!"open {p}" (Disk.openHandle p mode), none⟩
   handleWrite h d := do
     let name := s!"write {d.size} bytes to buffer"
-    if h.pipe.isNone then tryWorld name (Disk.write h.id d)
+    if h.pipe.isNone then tryDisk name (Disk.write h.id d)
     else if ← tryWorld name (Procs.bufferPipe h.id d) then flushHandle h
   handleFlush := flushHandle
   handleRead h n := match h.pipe with
-    | none => tryWorld "read" (Disk.read h.id n.toNat)
+    | none => tryDisk "read" (Disk.read h.id n.toNat)
     -- Like the C library, wait for all of it.
     | some i => if n == 0 then return .empty else readPipe i fun read data =>
       let taken := min (n.toNat - read.size) data.size
       (taken, read.size + taken == n.toNat)
   handleGetLine h := match h.pipe with
-    | none => tryWorld "getLine" (Disk.getLine h.id)
+    | none => tryDisk "getLine" (Disk.getLine h.id)
     | some i => readPipeLine i
-  handleRewind h := onFile h (tryWorld "rewind" (Disk.rewind h.id))
-  handleTruncate h := onFile h (tryWorld "truncate" (Disk.truncate h.id))
+  handleRewind h := onFile h (tryDisk "rewind" (Disk.rewind h.id))
+  handleTruncate h := onFile h (tryDisk "truncate" (Disk.truncate h.id))
   handleLock h exclusive := lockHandle h exclusive 1000000
-  handleTryLock h exclusive := worldOp "try to lock file" (Disk.tryLock h.id exclusive)
-  handleUnlock h := worldOp "unlock file" (Disk.unlock h.id)
-  readBinFile p := tryWorld s!"read {p}" (Disk.readFile p)
+  handleTryLock h exclusive := diskOp "try to lock file" (Disk.tryLock h.id exclusive)
+  handleUnlock h := diskOp "unlock file" (Disk.unlock h.id)
+  readBinFile p := tryDisk s!"read {p}" (Disk.readFile p)
   writeBinFile p d := do
     -- Two steps, as a crash can come in between.
-    let f ← tryWorld s!"truncate {p}" (Disk.openFile p .write)
-    tryWorld s!"write {d.size} bytes to {p}" (Disk.writeAt f 0 d)
-  rename a b := tryWorld s!"rename {a} to {b}" (Disk.rename a b)
-  renameIfNew a b := tryWorld s!"rename {a} to new {b}" (Disk.rename a b (replace := false))
-  hardLink a b := tryWorld s!"link {b} to {a}" (Disk.hardLink a b)
-  removeFile p := tryWorld s!"remove {p}" (Disk.removeFile p)
-  pathExists p := worldOp s!"exists {p}" (Disk.exists_ p)
-  metadata p := tryWorld s!"metadata of {p}" (Disk.metadata p)
-  createDir p := tryWorld s!"create directory {p}" (Disk.createDir p)
-  removeDir p := tryWorld s!"remove directory {p}" (Disk.removeDir p)
-  readDir p := tryWorld s!"list {p}" (Disk.readDir p)
+    let f ← tryDisk s!"truncate {p}" (Disk.openFile p .write)
+    tryDisk s!"write {d.size} bytes to {p}" (Disk.writeAt f 0 d)
+  rename a b := tryDisk s!"rename {a} to {b}" (Disk.rename a b)
+  renameIfNew a b := tryDisk s!"rename {a} to new {b}" (Disk.rename a b (replace := false))
+  hardLink a b := tryDisk s!"link {b} to {a}" (Disk.hardLink a b)
+  removeFile p := tryDisk s!"remove {p}" (Disk.removeFile p)
+  pathExists p := diskOp s!"exists {p}" (Disk.exists_ p)
+  metadata p := tryDisk s!"metadata of {p}" (Disk.metadata p)
+  createDir p := tryDisk s!"create directory {p}" (Disk.createDir p)
+  removeDir p := tryDisk s!"remove directory {p}" (Disk.removeDir p)
+  readDir p := tryDisk s!"list {p}" (Disk.readDir p)
   createTempFile := do
-    let (h, p) ← tryWorld "create temporary file" do
+    let (h, p) ← tryDisk "create temporary file" do
       let p ← Disk.createTemp false
       return (← Disk.openHandle p .write).map (·, p)
     return (⟨h, none⟩, p)
-  createTempDir := worldOp "create temporary directory" (Disk.createTemp true)
+  createTempDir := diskOp "create temporary directory" (Disk.createTemp true)
   syncPath p := do
-    let ms ← worldOp s!"start sync {p}" (Net.random 1 10)
+    let ms ← netOp s!"start sync {p}" (Net.random 1 10)
     -- Until it has taken this time, nothing is certain.
     Conc.sleep ms.toUInt32
-    tryWorld s!"sync {p}" (Disk.syncPath p)
+    tryDisk s!"sync {p}" (Disk.syncPath p)
 
 /-! ## The system -/
 
@@ -220,7 +229,7 @@ instance : MonadSystem (IOSim σ) where
     exit code
   SignalWaiter := SignalWaiter σ
   newSignalWaiter s r := return ⟨← worldOp s!"new waiter for {repr s}" (Net.newSignalWaiter s r)⟩
-  waitSignal w := startNet Int id "wait for signal" (Net.waitSignal w.id)
+  waitSignal w := startWorld Int id "wait for signal" (Net.waitSignal w.id)
   stopSignal w := worldOp "stop waiting for signal" (Net.stopSignal w.id)
 
 /-! ## Child processes -/

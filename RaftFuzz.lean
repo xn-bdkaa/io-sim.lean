@@ -10,5 +10,5 @@ def main (args : List String) : IO Unit := do
   for mistake in [Mistake.none, .forgetVote, .voteForAnyone, .commitOldTerm, .noSync] do
     let result := match RaftTests.check mistake runs batch with
       | .passed n _ => s!"passed {n} runs"
-      | .failed n r => s!"failed with seed {r.seed}, after {n} runs: {r.outcome}"
+      | .failed n r => s!"failed with seed {r.seed}, after {n} runs, {r.schedule.length} deviations left: {r.outcome}"
     IO.println s!"{repr mistake}: {result}"

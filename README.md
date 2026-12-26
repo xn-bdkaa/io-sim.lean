@@ -109,6 +109,17 @@ def crashTest (σ : Type) : IOSim σ (Option String) := do
 only by timeouts, or by a reset once the machine is back. A process should share no references with its
 earlier self, because those survive a crash.
 
+## Example: Raft
+
+[`Examples/Raft.lean`](Examples/Raft.lean) has leader election and log replication over UDP, with its state
+on disk. `lake test` runs a cluster in `IO`. [`RaftTests.lean`](RaftTests.lean) runs it in simulations that
+kill nodes, cut power and links, and lose messages, and checks that no term has two leaders, that nodes
+agree on the log, and that each command takes effect once.
+
+It also checks that classic mistakes are noticed. Some need rare coincidences, which is what
+`lake exe raftfuzz [runs] [batch]` is for: forgetting one's vote after a restart shows in about one of 10000
+runs, at some milliseconds each. The seed it prints then reproduces the failure in a single run.
+
 ## Porting a program
 
 | `IO` | `MonadConc m` |
@@ -147,3 +158,4 @@ Code written directly in `IO` has to be generalised first; it cannot be simulate
 `Sync` (algorithms of `Std.Sync` over the interface), `Network` (the model of
 TCP and UDP), `Disk` (that of files), `Run` (the scheduler), `Explore`.
 `lake build` checks the simulation tests, `lake test` runs the same programs in `IO`.
+Tested with Lean 4.37.0-rc2 and a 4.38 development version, on Linux.

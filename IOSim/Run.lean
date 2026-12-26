@@ -249,7 +249,7 @@ def assignWorker? (s : State) : Option State := do
     if holdsWorker && th.host == host then n + 1 else n
   let ready := s.pool.filter fun t => s.threads[t]?.any fun th => busy th.host < workers
   let first ← ready.head?
-  let prio t := (s.threads[t]?.map (·.prio)).getD 0
+  let prio (t : Nat) : Nat := (s.threads[t]?.map (·.prio)).getD 0
   let t := ready.foldl (fun best t => if prio t > prio best then t else best) first
   return { s with pool := s.pool.erase t }.wake t
 

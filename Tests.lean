@@ -1,6 +1,7 @@
 import IOSim
 import NetTests
 import HostTests
+import RaftTests
 
 /-! The simulations are checked at build time by `#guard`; `lake test` runs the programs in `IO`
 (some of the results expected there need at least two workers). -/
@@ -297,5 +298,6 @@ def main (args : List String) : IO UInt32 := do
     ← expect "closing" (closing IO) (false, some 1, none, false, false)]
   let net ← NetTests.main
   let files ← HostTests.main
-  -- `udpSum` leaves a server behind, which would keep the process alive.
-  IO.Process.exit (if net && files && results.all id then 0 else 1)
+  let raft ← RaftTests.main
+  -- `udpSum` and Raft leave servers behind, which would keep the process alive.
+  IO.Process.exit (if net && files && raft && results.all id then 0 else 1)
